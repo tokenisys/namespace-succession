@@ -1,0 +1,25 @@
+# The product package: the templates and the encoding, and nothing else. This is
+# the DAR that is uploaded to a participant.
+#
+# -Wno-crypto-text-is-alpha is required because DA.Crypto.Text (sha256,
+# secp256k1WithEcdsaOnly) is labelled alpha by Digital Asset.
+#
+# It does NOT depend on daml-script. The scripts live in the separate package in
+# tests/, because a package that holds both would carry daml-script into its own
+# upload closure. A validator operator should not be asked to vet daml-script,
+# and the package serves no purpose on a participant in any case: Daml Script
+# runs client-side.
+#
+# 0.2.0 adds the quantum-safe key. A version bump is not optional:
+# Canton refuses to vet two packages with the same name and version, whatever
+# their contents, with KNOWN_PACKAGE_VERSION. Measured 2026-12-03.
+sdk-version: 3.4.11
+name: succession-demo
+version: 0.2.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+build-options:
+  - --target=2.1
+  - -Wno-crypto-text-is-alpha

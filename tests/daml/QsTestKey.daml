@@ -1,0 +1,49 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- ══════════════════════════════════════════════════════════════════════════════
+-- QsTestKey.daml : a derived quantum-safe key, for the tests only.
+--
+-- A real key is 256 pairs of secrets drawn from the OS entropy pool by the
+-- service. A test key is derived from a seed instead, by the same rule on both
+-- sides of the gate, so that the vectors stay small: a literal signature is 512
+-- values of 64 hex characters, 16 kB, which has no business in a file anybody
+-- reads.
+--
+-- This lives in the evidence package and never in the uploaded one. A ledger
+-- package has no reason to know how to make a key, and this one does not.
+-- ══════════════════════════════════════════════════════════════════════════════
+
+module QsTestKey where
+
+import DA.Crypto.Text (BytesHex, sha256, toHex)
+
+import Encoding (qsBits, qsFingerprint, qsPairs)
+
+-- | One of the 512 secrets of a derived key: sha256 over the seed, the pair's
+-- index and the side. The same rule as tools/gen_vectors.py's qs_secret.
+qsSecretOf : Text -> Int -> Int -> BytesHex
+qsSecretOf seed i b = sha256 (seed <> toHex i <> toHex b)
+
+-- | The 256 pairs of a derived private key.
+qsPrivateOf : Text -> [(BytesHex, BytesHex)]
+qsPrivateOf seed = map (\i -> (qsSecretOf seed i 0, qsSecretOf seed i 1))
+                       [0 .. qsPairs - 1]
+
+-- | The public key, flattened in the fixed order the fingerprint is taken over.
+qsPublicFlatOf : Text -> [BytesHex]
+qsPublicFlatOf seed =
+  concatMap (\(a, b) -> [sha256 a, sha256 b]) (qsPrivateOf seed)
+
+qsFingerprintOf : Text -> BytesHex
+qsFingerprintOf seed = qsFingerprint (qsPublicFlatOf seed)
+
+-- | Sign a digest with a derived key: the secret for each bit, and the hash of
+-- the side left unrevealed.
+qsSignOf : Text -> BytesHex -> ([BytesHex], [BytesHex])
+-- The private key is zipped with the digest's bits rather than indexed: `!!`
+-- inside a map over 256 pairs walks the list every time, which is quadratic for
+-- no reason.
+qsSignOf seed digest =
+  let pick ((a, b), bit) =
+        (if bit == 0 then a else b, sha256 (if bit == 0 then b else a))
+      signed = map pick (zip (qsPrivateOf seed) (qsBits digest))
+  in (map fst signed, map snd signed)

@@ -1,0 +1,945 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- ══════════════════════════════════════════════════════════════════════════════
+-- TestSuccession.daml : one script per scenario.
+--
+-- Every signature, secret and commitment used here came from
+-- tools/gen_vectors.py and is proved against DAML by TestEncodingGate. Nothing
+-- in this file constructs a digest of its own. Intent bindings are computed
+-- through Encoding, because a real binding is over a party allocated at run
+-- time; the gate proves that construction against Python with a text stand-in.
+--
+-- Every refusal in this file was verified to fail for the reason it claims and
+-- not for an unrelated one: each submitMustFail was re-run as a plain submit
+-- and its assertion message read.
+--
+-- Run: daml test
+-- ══════════════════════════════════════════════════════════════════════════════
+
+module TestSuccession where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.List ((!!))
+
+import Encoding
+import QsTestKey
+import Succession
+import qualified Vectors as V
+
+-- ── fixture ─────────────────────────────────────────────────────────────────
+
+data Fixture = Fixture
+  with
+    operator : Party
+    owner : Party
+      -- ^ The identity's controller at epoch 0.
+    ownerStandby : Party
+      -- ^ A second party the owner holds, the target of its lawful action.
+    attacker : Party
+      -- ^ Holds the recovered classical private key. It is the same key as the
+      -- owner's, which is the premise of the whole exercise. It also holds an
+      -- identity of its own, to steal assets into.
+    successor : Party
+      -- ^ Holds the committed secret, and no classical key at all.
+    recipient : Party
+    outsider : Party
+      -- ^ Deliberately not a watcher.
+    statusCid : ContractId SchemeStatus
+    directoryCid : ContractId Directory
+    identityCid : ContractId Identity
+    identityBCid : ContractId Identity
+      -- ^ The attacker's own identity.
+    asset1Cid : ContractId Asset
+    asset2Cid : ContractId Asset
+
+-- | Registry with one identity at epoch 0, the attacker's own identity, and
+-- two assets owned by the first identity. The scheme is sound and no intent is
+-- registered yet.
+setupFixture : Script Fixture
+setupFixture = script do
+  operator <- allocateParty "registry-operator"
+  owner <- allocateParty "owner"
+  ownerStandby <- allocateParty "owner-standby"
+  attacker <- allocateParty "attacker"
+  successor <- allocateParty "successor"
+  recipient <- allocateParty "recipient"
+  outsider <- allocateParty "outsider"
+
+  let watchers = [owner, ownerStandby, attacker, successor, recipient]
+
+  statusCid <- submit operator do
+    createCmd SchemeStatus with
+      operator, scheme = V.schemeClassical, broken = False, watchers
+
+  directoryCid <- submit operator do
+    createCmd Directory with
+      operator
+      entries =
+        [ (V.labelOwner, owner)
+        , (V.labelOwnerStandby, ownerStandby)
+        , (V.labelAttacker, attacker)
+        , (V.labelSuccessor, successor)
+        , (V.labelRecipient, recipient)
+        ]           -- V.labelGhost is deliberately absent
+      watchers
+
+  identityCid <- submit operator do
+    createCmd Identity with
+      operator
+      identityId = V.identityId
+      scheme = V.schemeClassical
+      classicalPubKey = Some V.classicalPubKey
+      successorCommitment = V.commit0
+      epoch = 0
+      actionNonce = 0
+      controller_ = owner
+      intents = []
+      qsFingerprint = None
+      watchers
+
+  identityBCid <- submit operator do
+    createCmd Identity with
+      operator
+      identityId = V.identityIdB
+      scheme = V.schemeClassical
+      classicalPubKey = Some V.classicalPubKeyB
+      successorCommitment = V.commitB
+      epoch = 0
+      actionNonce = 0
+      controller_ = attacker
+      intents = []
+      qsFingerprint = None
+      watchers
+
+  asset1Cid <- submit operator do
+    createCmd Asset with
+      operator
+      assetId = "ASSET-0001"
+      ownerIdentityId = V.identityId
+      description = "the asset the attacker takes during the exposure window"
+      watchers
+
+  asset2Cid <- submit operator do
+    createCmd Asset with
+      operator
+      assetId = "ASSET-0002"
+      ownerIdentityId = V.identityId
+      description = "the asset that survives to answer to the successor"
+      watchers
+
+  pure Fixture with ..
+
+-- | The recommended practice: the owner registers its intent at the
+-- moment the commitment is made, not when it comes to claim.
+setupWithOwnerIntent : Script (Fixture, ContractId Identity)
+setupWithOwnerIntent = script do
+  f <- setupFixture
+  identityCid <- submit f.owner do
+    exerciseCmd f.identityCid Identity_RegisterIntent with
+      claimant = f.owner
+      binding = intentBinding V.secret0 f.owner
+  pure (f, identityCid)
+
+-- ── classical action: normal operation ──────────────────────────────────────
+
+-- | A classical action with a valid signature succeeds, re-pointing the
+-- controller to the party the Directory gives for the signed label.
+test_classical_action_with_valid_signature_succeeds : Script ()
+test_classical_action_with_valid_signature_succeeds = script do
+  f <- setupFixture
+  newCid <- submit f.owner do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelOwnerStandby
+      signature = V.ownerActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+
+  Some identity <- queryContractId f.operator newCid
+  identity.controller_ === f.ownerStandby    -- the label resolved
+  identity.actionNonce === 1                 -- the nonce advanced
+  identity.epoch === 0                       -- not a succession
+  identity.identityId === V.identityId
+  identity.successorCommitment === V.commit0
+
+  -- And the chain continues: the next signature, at the next nonce, works.
+  backCid <- submit f.owner do
+    exerciseCmd newCid Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelOwner
+      signature = V.ownerActSigN1
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+  Some back <- queryContractId f.operator backCid
+  back.controller_ === f.owner
+  back.actionNonce === 2
+  pure ()
+
+-- ── the exposure window ─────────────────────────────────────────────────────
+
+-- | The exposure. Before any break is declared, an attacker holding the
+-- recovered classical private key re-points the controller to itself and
+-- transfers an asset into an identity of its own. The ledger cannot refuse: the
+-- signature is valid, because it is the same key.
+--
+-- This is a real loss, and the test exists to document that the mechanism does
+-- not prevent it. It is faithful to a broken Canton root key, which can sign
+-- new delegations for its namespace.
+test_attacker_with_recovered_key_steals_an_asset_before_a_break : Script ()
+test_attacker_with_recovered_key_steals_an_asset_before_a_break = script do
+  f <- setupFixture
+
+  seizedCid <- submit f.attacker do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+
+  Some seized <- queryContractId f.operator seizedCid
+  seized.controller_ === f.attacker          -- the attacker now controls it
+
+  -- And so it can move what the identity owns, into its own identity.
+  stolenCid <- submit f.attacker do
+    exerciseCmd f.asset1Cid Asset_Transfer with
+      actor = f.attacker
+      identityCid = seizedCid
+      newOwnerIdentityCid = f.identityBCid
+
+  Some stolen <- queryContractId f.operator stolenCid
+  stolen.ownerIdentityId === V.identityIdB   -- the asset is gone
+  pure ()
+
+-- | What the stolen key cannot do. The attacker's action leaves the succession
+-- untouched: the commitment is the same and the registered intents are intact.
+-- This is THE INVARIANT, and it is why the succession path survives the
+-- exposure window.
+test_attacker_action_leaves_commitment_and_intents_unchanged : Script ()
+test_attacker_action_leaves_commitment_and_intents_unchanged = script do
+  (f, withIntent) <- setupWithOwnerIntent
+  Some before <- queryContractId f.operator withIntent
+
+  seizedCid <- submit f.attacker do
+    exerciseCmd withIntent Identity_ClassicalAction with
+      actor = f.attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+
+  Some after <- queryContractId f.operator seizedCid
+  after.successorCommitment === before.successorCommitment
+  after.intents === before.intents
+  after.intents === [Intent with claimant = f.owner, binding = intentBinding V.secret0 f.owner]
+  -- Only these two moved.
+  after.controller_ === f.attacker
+  after.actionNonce === 1
+  after.epoch === before.epoch
+  after.scheme === before.scheme
+  after.classicalPubKey === before.classicalPubKey
+  pure ()
+
+-- ── classical action: refusals ──────────────────────────────────────────────
+
+-- | After the scheme is declared broken, a signature that is still perfectly
+-- valid is refused. The key did not change; the ledger's willingness to accept
+-- it did.
+test_classical_action_refused_after_a_break_is_declared : Script ()
+test_classical_action_refused_after_a_break_is_declared = script do
+  f <- setupFixture
+  brokenStatusCid <- submit f.operator do
+    exerciseCmd f.statusCid SchemeStatus_DeclareBroken
+
+  submitMustFail f.owner do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelOwnerStandby
+      signature = V.ownerActSig
+      statusCid = brokenStatusCid
+      directoryCid = f.directoryCid
+
+  submitMustFail f.attacker do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSig
+      statusCid = brokenStatusCid
+      directoryCid = f.directoryCid
+  pure ()
+
+-- | A classical signature cannot be replayed. Once the nonce has advanced, the
+-- signature that moved it is dead, because the nonce is in the digest.
+test_replayed_classical_signature_is_refused : Script ()
+test_replayed_classical_signature_is_refused = script do
+  f <- setupFixture
+  newCid <- submit f.owner do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelOwnerStandby
+      signature = V.ownerActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+
+  -- The same signature, the same action, at nonce 1.
+  submitMustFail f.owner do
+    exerciseCmd newCid Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelOwnerStandby
+      signature = V.ownerActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+  pure ()
+
+-- | A SchemeStatus that is not this registry's, or not this identity's scheme,
+-- is refused. Without the operator check an attacker could simply present a
+-- status of its own making that says the broken scheme is sound.
+test_foreign_or_wrong_scheme_status_is_refused : Script ()
+test_foreign_or_wrong_scheme_status_is_refused = script do
+  f <- setupFixture
+  let watchers = [f.owner, f.ownerStandby, f.attacker, f.successor, f.recipient]
+
+  -- The real break.
+  _ <- submit f.operator do exerciseCmd f.statusCid SchemeStatus_DeclareBroken
+
+  -- The attacker's own status, which says secp256k1 is sound. It is a perfectly
+  -- valid contract; it simply is not this registry's.
+  attackerStatusCid <- submit f.attacker do
+    createCmd SchemeStatus with
+      operator = f.attacker
+      scheme = V.schemeClassical
+      broken = False
+      watchers
+
+  submitMustFail f.attacker do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSig
+      statusCid = attackerStatusCid
+      directoryCid = f.directoryCid
+
+  -- A status from the right operator, but for another scheme. The identity is
+  -- on secp256k1 and will not take a status about a different algorithm.
+  otherSchemeCid <- submit f.operator do
+    createCmd SchemeStatus with
+      operator = f.operator
+      scheme = V.schemeSuccessor
+      broken = False
+      watchers
+
+  submitMustFail f.attacker do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSig
+      statusCid = otherSchemeCid
+      directoryCid = f.directoryCid
+  pure ()
+
+-- | A tampered classical signature is refused. It is DER-shaped and one byte
+-- wrong.
+test_tampered_classical_signature_is_refused : Script ()
+test_tampered_classical_signature_is_refused = script do
+  f <- setupFixture
+  submitMustFail f.owner do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelOwnerStandby
+      signature = V.tamperedActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+  pure ()
+
+-- | A sound signature over a label the Directory does not carry is refused.
+-- The signature authorises an action that has nowhere to land.
+test_unknown_controller_label_is_refused : Script ()
+test_unknown_controller_label_is_refused = script do
+  f <- setupFixture
+  submitMustFail f.owner do
+    exerciseCmd f.identityCid Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelGhost
+      signature = V.ghostActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+  pure ()
+
+-- ── intents ─────────────────────────────────────────────────────────────────
+
+-- | One intent per claimant. A second from the same party is refused, which is
+-- what bounds the list: no party can enlarge it twice, so it cannot grow past
+-- the publication list and no claimant can crowd another out.
+test_second_intent_from_the_same_claimant_is_refused : Script ()
+test_second_intent_from_the_same_claimant_is_refused = script do
+  (f, withIntent) <- setupWithOwnerIntent
+  submitMustFail f.owner do
+    exerciseCmd withIntent Identity_RegisterIntent with
+      claimant = f.owner
+      binding = intentBinding V.secret1 f.owner
+  pure ()
+
+-- | An intent from a party the registry does not publish to is refused, and it
+-- is refused twice over, by two different mechanisms. Both are checked here
+-- because the first one hides the second.
+--
+-- A party outside the publication list cannot see the identity at all, so
+-- Canton stops it before any choice body runs: the refusal is a visibility
+-- error, not the watcher assertion. That is the real first line of defence.
+--
+-- The watcher assertion is reachable only by a party that can see the identity
+-- without being published to, which is possible because `controller_` is an
+-- observer in its own right. The second half of this test builds exactly that
+-- case, so the assertion is proved rather than assumed.
+test_intent_from_a_non_watcher_is_refused : Script ()
+test_intent_from_a_non_watcher_is_refused = script do
+  f <- setupFixture
+
+  -- 1. Cannot see it, so cannot reach the choice. Refused on visibility.
+  submitMustFail f.outsider do
+    exerciseCmd f.identityCid Identity_RegisterIntent with
+      claimant = f.outsider
+      binding = intentBinding V.secret0 f.outsider
+
+  -- 2. Can see it, as its controller, but is not published to. Refused on the
+  -- assertion.
+  oddCid <- submit f.operator do
+    createCmd Identity with
+      operator = f.operator
+      identityId = "NS-DEMO-ODD"
+      scheme = V.schemeClassical
+      classicalPubKey = Some V.classicalPubKey
+      successorCommitment = V.commit0
+      epoch = 0
+      actionNonce = 0
+      controller_ = f.outsider          -- an observer
+      intents = []
+      qsFingerprint = None
+      watchers = [f.owner]              -- but not a watcher
+  submitMustFail f.outsider do
+    exerciseCmd oddCid Identity_RegisterIntent with
+      claimant = f.outsider
+      binding = intentBinding V.secret0 f.outsider
+  pure ()
+
+-- ── the succession ──────────────────────────────────────────────────────────
+
+-- | The two-phase claim. The owner registers an intent, then reveals the
+-- committed secret and succeeds. It takes no classical key with it: after a
+-- break the successor holds a key the ledger cannot verify, and acts through
+-- its controller party alone.
+test_owner_registers_an_intent_then_reveals_and_succeeds : Script ()
+test_owner_registers_an_intent_then_reveals_and_succeeds = script do
+  f <- setupFixture
+
+  -- The scheme is broken, so no classical action is possible. Succession is
+  -- the only way the identity can still be used.
+  _ <- submit f.operator do exerciseCmd f.statusCid SchemeStatus_DeclareBroken
+
+  withIntent <- submit f.owner do
+    exerciseCmd f.identityCid Identity_RegisterIntent with
+      claimant = f.owner
+      binding = intentBinding V.secret0 f.owner
+
+  succeededCid <- submit f.owner do
+    exerciseCmd withIntent Identity_Succeed with
+      newController = f.owner
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+
+  Some identity <- queryContractId f.operator succeededCid
+  identity.identityId === V.identityId          -- the name survives
+  identity.epoch === 1                          -- epoch + 1
+  identity.actionNonce === 0                    -- reset, safely: the epoch moved
+  identity.controller_ === f.owner
+  identity.scheme === V.schemeSuccessor
+  identity.classicalPubKey === None             -- no classical key at all
+  identity.successorCommitment === V.commit1
+  identity.intents === []                       -- cleared by the succession
+
+  -- With no classical key, a classical action is impossible by construction.
+  -- The status presented is for the identity's NEW scheme and says it is
+  -- sound, so the scheme check passes and the missing key is genuinely what
+  -- refuses this. Presenting the old secp256k1 status instead would be refused
+  -- a step earlier, on the scheme, and would prove nothing about the key.
+  pqStatusCid <- submit f.operator do
+    createCmd SchemeStatus with
+      operator = f.operator
+      scheme = V.schemeSuccessor
+      broken = False
+      watchers = [f.owner, f.ownerStandby, f.attacker, f.successor, f.recipient]
+  submitMustFail f.owner do
+    exerciseCmd succeededCid Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelOwnerStandby
+      signature = V.ownerActSig
+      statusCid = pqStatusCid
+      directoryCid = f.directoryCid
+  pure ()
+
+-- | The case the two-phase claim exists for. The attacker sees the secret and
+-- registers an intent of its own, after the owner's. It cannot succeed: the
+-- earliest intent the secret opens names the owner, and only that party may
+-- claim. Registering later buys nothing.
+test_attacker_registering_after_the_owner_loses_to_the_earlier_intent : Script ()
+test_attacker_registering_after_the_owner_loses_to_the_earlier_intent = script do
+  f <- setupFixture
+
+  ownerIntent <- submit f.owner do
+    exerciseCmd f.identityCid Identity_RegisterIntent with
+      claimant = f.owner
+      binding = intentBinding V.secret0 f.owner
+
+  -- The attacker has seen the secret and binds it to itself.
+  bothIntents <- submit f.attacker do
+    exerciseCmd ownerIntent Identity_RegisterIntent with
+      claimant = f.attacker
+      binding = intentBinding V.secret0 f.attacker
+
+  submitMustFail f.attacker do
+    exerciseCmd bothIntents Identity_Succeed with
+      newController = f.attacker
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+
+  -- The owner still can, with the attacker's intent sitting in the list.
+  succeededCid <- submit f.owner do
+    exerciseCmd bothIntents Identity_Succeed with
+      newController = f.owner
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+  Some identity <- queryContractId f.operator succeededCid
+  identity.controller_ === f.owner
+  identity.epoch === 1
+  pure ()
+
+-- | The same race, with the owner's intent registered at setup, which is the
+-- recommended practice. An attacker that registers only once it has seen the
+-- secret is always later, and so can never succeed.
+test_owner_intent_at_commitment_time_defeats_a_later_attacker : Script ()
+test_owner_intent_at_commitment_time_defeats_a_later_attacker = script do
+  (f, withOwnerIntent) <- setupWithOwnerIntent
+
+  bothIntents <- submit f.attacker do
+    exerciseCmd withOwnerIntent Identity_RegisterIntent with
+      claimant = f.attacker
+      binding = intentBinding V.secret0 f.attacker
+
+  submitMustFail f.attacker do
+    exerciseCmd bothIntents Identity_Succeed with
+      newController = f.attacker
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+  pure ()
+
+-- | A reveal with no matching intent is refused, however good the secret is.
+-- The intent is not a formality: it is what fixes who the secret belongs to.
+test_reveal_with_no_matching_intent_is_refused : Script ()
+test_reveal_with_no_matching_intent_is_refused = script do
+  f <- setupFixture
+
+  -- No intents at all.
+  submitMustFail f.owner do
+    exerciseCmd f.identityCid Identity_Succeed with
+      newController = f.owner
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+
+  -- An intent exists, but it binds a different secret, so this secret opens
+  -- nothing in the list.
+  wrongBinding <- submit f.owner do
+    exerciseCmd f.identityCid Identity_RegisterIntent with
+      claimant = f.owner
+      binding = intentBinding V.secret1 f.owner
+  submitMustFail f.owner do
+    exerciseCmd wrongBinding Identity_Succeed with
+      newController = f.owner
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+  pure ()
+
+-- | The attacker holds the classical key and not the secret. A wrong preimage
+-- is refused, which is the point: after a break, authority rests on something
+-- a quantum computer does not give you.
+test_attacker_with_a_wrong_secret_is_refused : Script ()
+test_attacker_with_a_wrong_secret_is_refused = script do
+  f <- setupFixture
+  withIntent <- submit f.attacker do
+    exerciseCmd f.identityCid Identity_RegisterIntent with
+      claimant = f.attacker
+      binding = intentBinding V.wrongSecret f.attacker
+
+  submitMustFail f.attacker do
+    exerciseCmd withIntent Identity_Succeed with
+      newController = f.attacker
+      secret = V.wrongSecret
+      newScheme = V.schemeClassical
+      newClassicalPubKey = Some V.classicalPubKey
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+
+  Some identity <- queryContractId f.operator withIntent
+  identity.epoch === 0
+  identity.successorCommitment === V.commit0
+  pure ()
+
+-- | The revealed secret is public from the moment it is used. Replaying it
+-- against the commitment installed by that same succession is refused, and so
+-- is installing the commitment the revealed secret itself opens.
+test_revealed_secret_replayed_against_the_new_commitment_is_refused : Script ()
+test_revealed_secret_replayed_against_the_new_commitment_is_refused = script do
+  (f, withIntent) <- setupWithOwnerIntent
+
+  succeededCid <- submit f.owner do
+    exerciseCmd withIntent Identity_Succeed with
+      newController = f.owner
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+
+  -- The attacker has seen secret0 on the ledger and tries it against the new
+  -- commitment. It needs an intent first, which it is free to register.
+  attackerIntent <- submit f.attacker do
+    exerciseCmd succeededCid Identity_RegisterIntent with
+      claimant = f.attacker
+      binding = intentBinding V.secret0 f.attacker
+  submitMustFail f.attacker do
+    exerciseCmd attackerIntent Identity_Succeed with
+      newController = f.attacker
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commitB
+      newQsFingerprint = None
+
+  -- Nor may a claimant install the commitment its own revealed secret opens.
+  (f2, withIntent2) <- setupWithOwnerIntent
+  submitMustFail f2.owner do
+    exerciseCmd withIntent2 Identity_Succeed with
+      newController = f2.owner
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit0
+      newQsFingerprint = None
+  pure ()
+
+-- ── what succession is for ──────────────────────────────────────────────────
+
+-- | The asset the attacker did not take. Its contract id never changed and it
+-- still names the identity it was issued to. What changed is who can move it:
+-- the successor can, holding no classical key at all, and the old controller
+-- cannot.
+test_surviving_asset_moves_only_for_the_new_controller : Script ()
+test_surviving_asset_moves_only_for_the_new_controller = script do
+  (f, withIntent) <- setupWithOwnerIntent
+
+  -- The attacker takes the first asset during the exposure window.
+  seizedCid <- submit f.attacker do
+    exerciseCmd withIntent Identity_ClassicalAction with
+      actor = f.attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+  _ <- submit f.attacker do
+    exerciseCmd f.asset1Cid Asset_Transfer with
+      actor = f.attacker
+      identityCid = seizedCid
+      newOwnerIdentityCid = f.identityBCid
+
+  -- The break is declared and the successor claims, on the owner's intent.
+  _ <- submit f.operator do exerciseCmd f.statusCid SchemeStatus_DeclareBroken
+  succeededCid <- submit f.owner do
+    exerciseCmd seizedCid Identity_Succeed with
+      newController = f.owner
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+
+  -- The second asset is exactly as it was: same contract id, same owner.
+  Some asset2 <- queryContractId f.operator f.asset2Cid
+  asset2.ownerIdentityId === V.identityId
+  asset2.assetId === "ASSET-0002"
+
+  -- The attacker, who held the identity minutes ago, cannot move it.
+  submitMustFail f.attacker do
+    exerciseCmd f.asset2Cid Asset_Transfer with
+      actor = f.attacker
+      identityCid = succeededCid
+      newOwnerIdentityCid = f.identityBCid
+
+  -- The new controller can, with no classical key anywhere in the picture.
+  movedCid <- submit f.owner do
+    exerciseCmd f.asset2Cid Asset_Transfer with
+      actor = f.owner
+      identityCid = succeededCid
+      newOwnerIdentityCid = f.identityBCid
+  Some moved <- queryContractId f.operator movedCid
+  moved.ownerIdentityId === V.identityIdB
+  pure ()
+
+-- | A classical signature does not cross a succession. Here
+-- the successor does take a classical key, under a sound scheme, so that the
+-- epoch binding can be shown working rather than only asserted.
+test_classical_signature_does_not_cross_a_succession : Script ()
+test_classical_signature_does_not_cross_a_succession = script do
+  (f, withIntent) <- setupWithOwnerIntent
+
+  succeededCid <- submit f.successor do
+    exerciseCmd withIntent Identity_RegisterIntent with
+      claimant = f.successor
+      binding = intentBinding V.secret0 f.successor
+  -- The owner registered first, so the owner is the only claimant. It succeeds
+  -- and takes a fresh classical key under the same, still sound, scheme.
+  newIdentity <- submit f.owner do
+    exerciseCmd succeededCid Identity_Succeed with
+      newController = f.owner
+      secret = V.secret0
+      newScheme = V.schemeClassical
+      newClassicalPubKey = Some V.successorPubKey
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+
+  -- The owner's epoch-0 signature, presented at epoch 1.
+  submitMustFail f.owner do
+    exerciseCmd newIdentity Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelOwnerStandby
+      signature = V.ownerActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+
+  -- The new key, at the new epoch, is accepted.
+  actedCid <- submit f.owner do
+    exerciseCmd newIdentity Identity_ClassicalAction with
+      actor = f.owner
+      newControllerLabel = V.labelRecipient
+      signature = V.successorActSig
+      statusCid = f.statusCid
+      directoryCid = f.directoryCid
+  Some identity <- queryContractId f.operator actedCid
+  identity.controller_ === f.recipient
+  identity.epoch === 1
+  identity.actionNonce === 1
+  identity.identityId === V.identityId
+  pure ()
+
+
+-- ── the quantum-safe key ────────────────────────────────────────────────────
+--
+-- After recovery the identity is governed by a Lamport one-time key over
+-- SHA-256, which Canton verifies on ledger. The scenarios below are the
+-- evidence that it verifies what it claims to: the positive case alone would
+-- also pass against a check that accepted everything.
+
+-- | Recovered, and holding its first quantum-safe key.
+--
+-- It returns a SOUND status for the identity's new scheme as well. Declaring
+-- secp256k1 broken archives the fixture's own status contract, so a test that
+-- reaches for `f.statusCid` afterwards is refused for being handed a dead
+-- contract rather than for the reason it means to show. That mistake was made
+-- here and caught by reading the refusal, which is why it is worth the extra
+-- return value.
+setupRecovered : Script (Fixture, ContractId Identity, ContractId SchemeStatus)
+setupRecovered = script do
+  (f, withIntent) <- setupWithOwnerIntent
+  _ <- submit f.operator do exerciseCmd f.statusCid SchemeStatus_DeclareBroken
+  cid <- submit f.owner do
+    exerciseCmd withIntent Identity_Succeed with
+      newController = f.owner
+      secret = V.secret0
+      newScheme = "lamport-sha256"
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = Some (qsFingerprintOf V.qsSeedA)
+  liveStatus <- submit f.operator do
+    createCmd SchemeStatus with
+      operator = f.operator
+      scheme = "lamport-sha256"
+      broken = False
+      watchers = [f.owner, f.ownerStandby, f.attacker, f.successor, f.recipient]
+  pure (f, cid, liveStatus)
+
+
+test_quantum_safe_action_is_accepted : Script ()
+test_quantum_safe_action_is_accepted = script do
+  (f, cid, _) <- setupRecovered
+  Some before <- queryContractId f.operator cid
+  before.qsFingerprint === Some (qsFingerprintOf V.qsSeedA)
+
+  let nextFp = qsFingerprintOf V.qsSeedB
+      digest = qsActionDigest before.identityId before.epoch V.labelRecipient nextFp
+      (revealed, others) = qsSignOf V.qsSeedA digest
+  newCid <- submit f.owner do
+    exerciseCmd cid Identity_QuantumSafeAction with
+      actor = f.owner
+      newControllerLabel = V.labelRecipient
+      revealed
+      others
+      nextFingerprint = nextFp
+      directoryCid = f.directoryCid
+
+  Some after <- queryContractId f.operator newCid
+  after.controller_ === f.recipient
+  -- The key that signed is gone; the one it named is in its place.
+  after.qsFingerprint === Some nextFp
+  after.epoch === before.epoch
+  after.actionNonce === before.actionNonce + 1
+  pure ()
+
+
+test_a_reused_quantum_safe_key_is_refused : Script ()
+test_a_reused_quantum_safe_key_is_refused = script do
+  (f, cid, _) <- setupRecovered
+  Some before <- queryContractId f.operator cid
+  let nextFp = qsFingerprintOf V.qsSeedB
+      digest = qsActionDigest before.identityId before.epoch V.labelRecipient nextFp
+      (revealed, others) = qsSignOf V.qsSeedA digest
+  newCid <- submit f.owner do
+    exerciseCmd cid Identity_QuantumSafeAction with
+      actor = f.owner, newControllerLabel = V.labelRecipient
+      revealed, others, nextFingerprint = nextFp, directoryCid = f.directoryCid
+
+  -- Key A signed once and was retired in that same transaction. Signing with
+  -- it again is refused, because the identity now holds B's fingerprint.
+  Some after <- queryContractId f.operator newCid
+  let digest2 = qsActionDigest after.identityId after.epoch V.labelOwner (qsFingerprintOf V.qsSeedA)
+      (revealed2, others2) = qsSignOf V.qsSeedA digest2
+  submitMustFail f.owner do
+    exerciseCmd newCid Identity_QuantumSafeAction with
+      actor = f.owner, newControllerLabel = V.labelOwner
+      revealed = revealed2, others = others2
+      nextFingerprint = qsFingerprintOf V.qsSeedA
+      directoryCid = f.directoryCid
+  pure ()
+
+
+test_a_quantum_safe_signature_with_a_wrong_bit_is_refused : Script ()
+test_a_quantum_safe_signature_with_a_wrong_bit_is_refused = script do
+  (f, cid, _) <- setupRecovered
+  Some i <- queryContractId f.operator cid
+  let nextFp = qsFingerprintOf V.qsSeedB
+      digest = qsActionDigest i.identityId i.epoch V.labelRecipient nextFp
+      (revealed, others) = qsSignOf V.qsSeedA digest
+      -- One secret taken from the wrong side of its bit: the rest of the
+      -- signature is genuine, which is what makes this the sharp case.
+      wrong = qsSecretOf V.qsSeedA 7 (1 - (qsBits digest !! 7))
+      tampered = take 7 revealed <> [wrong] <> drop 8 revealed
+  submitMustFail f.owner do
+    exerciseCmd cid Identity_QuantumSafeAction with
+      actor = f.owner, newControllerLabel = V.labelRecipient
+      revealed = tampered, others, nextFingerprint = nextFp
+      directoryCid = f.directoryCid
+  pure ()
+
+
+test_a_quantum_safe_signature_for_another_action_is_refused : Script ()
+test_a_quantum_safe_signature_for_another_action_is_refused = script do
+  (f, cid, _) <- setupRecovered
+  Some i <- queryContractId f.operator cid
+  let nextFp = qsFingerprintOf V.qsSeedB
+      digest = qsActionDigest i.identityId i.epoch V.labelRecipient nextFp
+      (revealed, others) = qsSignOf V.qsSeedA digest
+  -- Signed for `recipient`, submitted for `attacker`.
+  submitMustFail f.owner do
+    exerciseCmd cid Identity_QuantumSafeAction with
+      actor = f.owner, newControllerLabel = V.labelAttacker
+      revealed, others, nextFingerprint = nextFp, directoryCid = f.directoryCid
+  pure ()
+
+
+test_the_attacker_cannot_act_classically_after_recovery : Script ()
+test_the_attacker_cannot_act_classically_after_recovery = script do
+  (f, cid, liveStatus) <- setupRecovered
+  -- It still holds the classical private key. The identity no longer holds a
+  -- classical public key, so there is nothing for that signature to match.
+  --
+  -- The status presented is a LIVE and SOUND one for the identity's new
+  -- scheme, so the operator, scheme and broken checks all pass and the missing
+  -- key is genuinely what refuses this. Handing it the old secp256k1 status
+  -- would be refused for being archived, and would prove nothing.
+  submitMustFail f.attacker do
+    exerciseCmd cid Identity_ClassicalAction with
+      actor = f.attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSig
+      statusCid = liveStatus
+      directoryCid = f.directoryCid
+  pure ()
+
+
+test_a_party_alone_cannot_move_an_asset_after_recovery : Script ()
+test_a_party_alone_cannot_move_an_asset_after_recovery = script do
+  (f, cid, _) <- setupRecovered
+  -- The owner controls the identity, but control is no longer enough: an
+  -- identity governed by a quantum-safe key moves its assets only with a
+  -- signature that key made.
+  submitMustFail f.owner do
+    exerciseCmd f.asset2Cid Asset_Transfer with
+      actor = f.owner
+      identityCid = cid
+      newOwnerIdentityCid = f.identityBCid
+  pure ()
+
+
+test_the_quantum_safe_transfer_is_accepted : Script ()
+test_the_quantum_safe_transfer_is_accepted = script do
+  (f, cid, _) <- setupRecovered
+  Some i <- queryContractId f.operator cid
+  let nextFp = qsFingerprintOf V.qsSeedB
+      action = qsTransferAction "ASSET-0002" V.identityIdB
+      digest = qsTransferDigest i.identityId i.epoch action nextFp
+      (revealed, others) = qsSignOf V.qsSeedA digest
+  newCid <- submit f.owner do
+    exerciseCmd cid Identity_QuantumSafeTransfer with
+      actor = f.owner
+      assetCid = f.asset2Cid
+      newOwnerIdentityCid = f.identityBCid
+      revealed, others, nextFingerprint = nextFp
+
+  Some after <- queryContractId f.operator newCid
+  after.qsFingerprint === Some nextFp
+  moved <- queryFilter @Asset f.operator (\a -> a.assetId == "ASSET-0002")
+  map (\(_, a) -> a.ownerIdentityId) moved === [V.identityIdB]
+  pure ()
+
+
+test_an_action_signature_is_not_a_transfer_signature : Script ()
+test_an_action_signature_is_not_a_transfer_signature = script do
+  (f, cid, _) <- setupRecovered
+  Some i <- queryContractId f.operator cid
+  let nextFp = qsFingerprintOf V.qsSeedB
+      action = qsTransferAction "ASSET-0002" V.identityIdB
+      -- The transfer's own action text, signed under the ACTION tag.
+      digest = qsActionDigest i.identityId i.epoch action nextFp
+      (revealed, others) = qsSignOf V.qsSeedA digest
+  submitMustFail f.owner do
+    exerciseCmd cid Identity_QuantumSafeTransfer with
+      actor = f.owner
+      assetCid = f.asset2Cid
+      newOwnerIdentityCid = f.identityBCid
+      revealed, others, nextFingerprint = nextFp
+  pure ()

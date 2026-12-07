@@ -1,0 +1,192 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- ══════════════════════════════════════════════════════════════════════════════
+-- Encoding.daml : the one definition of every hashed or signed value.
+--
+-- No template computes a digest, a commitment or a binding of its own; they all
+-- call in here, and TestEncodingGate proves these functions agree with
+-- tools/gen_vectors.py on every vector. If they ever disagree, the mismatch is
+-- the report: the Python side is authoritative by construction, and no vector
+-- or test is adjusted to reach green.
+--
+-- Conventions, each measured against DAML on a live ledger, not assumed:
+--   * DA.Crypto.Text.sha256 is BytesHex -> BytesHex. It hashes the DECODED
+--     bytes of its argument, so every input here is hex, concatenated as hex.
+--   * toHex on Text is UTF-8 encoding; toHex on Int is 8-byte big-endian;
+--     toHex on Party is toHex of that party's text.
+--   * A public key is 176-hex secp256k1 SubjectPublicKeyInfo DER; a signature
+--     is DER, low-S canonical.
+--   * secp256k1WithEcdsaOnly verifies a raw ECDSA signature over the 32-byte
+--     digest with no re-hash.
+-- ══════════════════════════════════════════════════════════════════════════════
+
+module Encoding where
+
+import DA.Crypto.Text (BytesHex, PublicKeyHex, SignatureHex, sha256, secp256k1WithEcdsaOnly, toHex)
+import DA.List (zip3)
+import qualified DA.Text as T
+
+-- | Domain tag for a classical action, pinned as a literal rather than
+-- computed at runtime, so the tag cannot drift: toHex "succession-act".
+actTagHex : BytesHex
+actTagHex = "73756363657373696f6e2d616374"
+
+-- | The digest a classical key signs to authorise an action on an identity.
+--
+-- It binds four things:
+--   identityId          so a signature cannot be moved to another identity;
+--   epoch               so it cannot be replayed across a succession;
+--   actionNonce         so it cannot be replayed at all, even within an epoch;
+--   newControllerLabel  the action itself, which re-points the controller.
+--
+-- The action names a Directory label rather than a party. A Canton party
+-- identifier is allocated at run time and so cannot be signed off ledger; the
+-- registry's Directory resolves the label to a party on ledger. That is what
+-- lets a stolen classical key carry real authority, as a broken Canton root
+-- key does: it can re-point the controller, and so move assets, until a break
+-- is declared.
+actionDigest : Text -> Int -> Int -> Text -> BytesHex
+actionDigest identityId epoch actionNonce newControllerLabel =
+  sha256 (actTagHex <> toHex identityId <> toHex epoch
+                    <> toHex actionNonce <> toHex newControllerLabel)
+
+-- | The successor commitment: sha256 over the decoded bytes of the secret.
+-- This is the whole of the post-quantum assumption. Breaking it needs a
+-- preimage of SHA-256, not a discrete logarithm, so a quantum computer that
+-- recovers the classical key does not touch it.
+commitmentOf : BytesHex -> BytesHex
+commitmentOf secretHex = sha256 secretHex
+
+-- | A claim intent binding, over a claimant's party text.
+intentBindingOf : BytesHex -> Text -> BytesHex
+intentBindingOf secretHex claimantText = sha256 (secretHex <> toHex claimantText)
+
+-- | A claim intent binding: sha256 (secret <> toHex claimant).
+--
+-- A claimant registers this before revealing anything. The earliest registered
+-- intent that the revealed secret opens names the only party that may succeed,
+-- so a secret seen in flight cannot be turned into a claim by whoever saw it.
+-- The binding reveals nothing about the secret, being a hash of it.
+intentBinding : BytesHex -> Party -> BytesHex
+intentBinding secretHex claimant = intentBindingOf secretHex (partyToText claimant)
+
+-- ── the quantum-safe key: Lamport over SHA-256 ──────────────────────────────
+--
+-- A private key is 256 pairs of 32-byte secrets; the public key is their 512
+-- hashes; the fingerprint is sha256 over those hashes in a fixed order, and the
+-- fingerprint is the only part the ledger stores. To sign a 256-bit digest the
+-- signer reveals, for each bit, the secret of that bit's side, and supplies the
+-- hash of the other side, which is what lets a verifier rebuild the whole
+-- public key and hash it back to the fingerprint.
+--
+-- Each key signs ONCE: revealing half the secrets would make a second signature
+-- over a different digest forgeable. So every signature names the fingerprint of
+-- the key that will sign next, and the choice installs it in the same
+-- transaction, which makes accepting a signature and retiring its key one act.
+--
+-- Nothing here needs a curve, a pairing or a lattice. SHA-256 is the whole of
+-- it, which is why Canton can verify this on ledger today with nothing but
+-- DA.Crypto.Text, and why a quantum computer does not help: a hash does not run
+-- backwards. It is a one-time scheme built for this demo, not a standardised
+-- one such as ML-DSA, which Canton cannot verify on ledger at all. That gap is
+-- part of what the proposal asks Canton to close.
+
+-- Two tags, not one. A quantum-safe signature authorises either an action or a
+-- transfer, and the two must not be interchangeable: without separate tags a
+-- signature obtained for one could be presented as the other, since the rest of
+-- the digest's shape is the same. The cross-tag refusal is in the gate.
+qsActTagHex : BytesHex
+qsActTagHex = "73756363657373696f6e2d71732d616374"            -- toHex "succession-qs-act"
+
+qsTransferTagHex : BytesHex
+qsTransferTagHex = "73756363657373696f6e2d71732d7472616e73666572"  -- toHex "succession-qs-transfer"
+
+-- | How many pairs a key has: one per bit of a sha256 digest.
+qsPairs : Int
+qsPairs = 256
+
+-- | One hex digit's value. sha256 emits lowercase; uppercase is accepted so a
+-- value that has been through a system that upper-cases it still verifies.
+hexVal : Text -> Int
+hexVal "0" = 0
+hexVal "1" = 1
+hexVal "2" = 2
+hexVal "3" = 3
+hexVal "4" = 4
+hexVal "5" = 5
+hexVal "6" = 6
+hexVal "7" = 7
+hexVal "8" = 8
+hexVal "9" = 9
+hexVal "a" = 10
+hexVal "b" = 11
+hexVal "c" = 12
+hexVal "d" = 13
+hexVal "e" = 14
+hexVal "f" = 15
+hexVal "A" = 10
+hexVal "B" = 11
+hexVal "C" = 12
+hexVal "D" = 13
+hexVal "E" = 14
+hexVal "F" = 15
+hexVal c = error ("not a hex digit: " <> c)
+
+-- | The bits of a digest, most significant first within each hex digit. A
+-- 64-character digest gives exactly 256 of them, one per key pair.
+qsBits : BytesHex -> [Int]
+qsBits h = concatMap nibble (T.explode h)
+  where
+    nibble c =
+      let v = hexVal c
+      in [(v / 8) % 2, (v / 4) % 2, (v / 2) % 2, v % 2]
+
+-- | sha256 over the 512 public hashes in a fixed order: pair 0 side 0, pair 0
+-- side 1, pair 1 side 0, and so on. The order is part of the scheme, so two
+-- keys holding the same hashes in a different order do not share a fingerprint.
+qsFingerprint : [BytesHex] -> BytesHex
+qsFingerprint flat = sha256 (T.implode flat)
+
+-- | What a quantum-safe signature commits to: the identity, its epoch, the
+-- action, and the fingerprint of the key that will sign next. Binding the next
+-- key is what stops a signature being lifted out of the chain it belongs to.
+qsDigestWith : BytesHex -> Text -> Int -> Text -> BytesHex -> BytesHex
+qsDigestWith tag identityId epoch action nextFingerprint =
+  sha256 (tag <> toHex identityId <> toHex epoch
+              <> toHex action <> nextFingerprint)
+
+-- | An action: the action text is the Directory label the controller moves to.
+qsActionDigest : Text -> Int -> Text -> BytesHex -> BytesHex
+qsActionDigest = qsDigestWith qsActTagHex
+
+-- | A transfer: the action text is built on ledger from the contracts
+-- themselves, as `transfer <assetId> to <recipientIdentityId>`, so a signature
+-- cannot be moved to another asset or another recipient.
+qsTransferDigest : Text -> Int -> Text -> BytesHex -> BytesHex
+qsTransferDigest = qsDigestWith qsTransferTagHex
+
+-- | The action text a transfer signs over. On ledger it is built from the
+-- fetched contracts and never taken from the submission.
+qsTransferAction : Text -> Text -> Text
+qsTransferAction assetId recipientIdentityId =
+  "transfer " <> assetId <> " to " <> recipientIdentityId
+
+-- | Verify a one-time signature against the fingerprint the ledger holds.
+--
+-- 256 hash checks and one more over the rebuilt public key. `revealed` carries
+-- the secret for each bit of the digest; `others` carries the hash of the side
+-- left unrevealed, which the verifier cannot compute and the signer must
+-- supply.
+qsVerify : BytesHex -> [BytesHex] -> [BytesHex] -> BytesHex -> Bool
+qsVerify digest revealed others fingerprint =
+  let bits = qsBits digest
+      sides (b, s, o) = let h = sha256 s in if b == 0 then [h, o] else [o, h]
+  in length bits == qsPairs
+     && length revealed == qsPairs
+     && length others == qsPairs
+     && qsFingerprint (concatMap sides (zip3 bits revealed others)) == fingerprint
+
+-- | Classical signature verification. secp256k1WithEcdsaOnly performs no key
+-- validation beyond the DER shape, which is adequate here because the key is
+-- recorded on the identity by its own registry.
+verifyClassical : SignatureHex -> BytesHex -> PublicKeyHex -> Bool
+verifyClassical = secp256k1WithEcdsaOnly

@@ -1,0 +1,286 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- ══════════════════════════════════════════════════════════════════════════════
+-- Demo.daml : the story, end to end, in order.
+--
+-- Run:
+--   daml build
+--   daml script --dar .daml/dist/succession-demo-0.1.0.dar \
+--     --script-name Demo:demo --ide-ledger
+--
+-- Or, with the rest of the evidence, `daml test`, which runs this too.
+--
+-- Every value it uses was generated off ledger by tools/gen_vectors.py and
+-- proved against DAML by TestEncodingGate. Nothing here is narration over a
+-- mock: each step is a real ledger transaction, and each refusal is the ledger
+-- refusing.
+-- ══════════════════════════════════════════════════════════════════════════════
+
+module Demo where
+
+import Daml.Script
+
+import Encoding
+import Succession
+import qualified Vectors as V
+
+demo : Script ()
+demo = script do
+  debug "===================================================================="
+  debug " COMMITTED KEY SUCCESSION"
+  debug " An identity outlives the key that created it."
+  debug "===================================================================="
+
+  operator <- allocateParty "registry-operator"
+  owner <- allocateParty "owner"
+  ownerStandby <- allocateParty "owner-standby"
+  attacker <- allocateParty "attacker"
+  recipient <- allocateParty "recipient"
+  let watchers = [owner, ownerStandby, attacker, recipient]
+
+  debug ""
+  debug "1. The registry opens. The classical signature scheme is sound, and a"
+  debug "   directory maps controller labels to parties. A classical action"
+  debug "   signs a label, never a party: a party identifier is allocated at"
+  debug "   run time, so it cannot be signed in advance."
+  statusCid <- submit operator do
+    createCmd SchemeStatus with
+      operator, scheme = V.schemeClassical, broken = False, watchers
+  directoryCid <- submit operator do
+    createCmd Directory with
+      operator
+      entries =
+        [ (V.labelOwner, owner)
+        , (V.labelOwnerStandby, ownerStandby)
+        , (V.labelAttacker, attacker)
+        , (V.labelRecipient, recipient)
+        ]
+      watchers
+  debug "   secp256k1: sound. Directory published."
+
+  debug ""
+  debug "2. An identity is registered. It records a classical public key and a"
+  debug "   commitment to a secret only its owner knows. The commitment is a"
+  debug "   SHA-256 hash, so breaking it needs a preimage, not a discrete"
+  debug "   logarithm: a quantum computer does not help."
+  genesisCid <- submit operator do
+    createCmd Identity with
+      operator
+      identityId = V.identityId
+      scheme = V.schemeClassical
+      classicalPubKey = Some V.classicalPubKey
+      successorCommitment = V.commit0
+      epoch = 0
+      actionNonce = 0
+      controller_ = owner
+      intents = []
+      qsFingerprint = None
+      watchers
+  debug ("   identity  : " <> V.identityId)
+  debug  "   epoch     : 0, nonce 0"
+  debug ("   commitment: " <> V.commit0)
+
+  debug ""
+  debug "3. The owner registers its intent to claim NOW, at the moment the"
+  debug "   commitment is made. This is the recommended practice, and the"
+  debug "   reason is step 8: an owner who waits is protected only against"
+  debug "   claimants later than itself. The intent is a hash of the secret"
+  debug "   bound to the owner's party, so it discloses nothing; what it does"
+  debug "   is fix, on the record, who this secret will ever entitle."
+  identityCid <- submit owner do
+    exerciseCmd genesisCid Identity_RegisterIntent with
+      claimant = owner
+      binding = intentBinding V.secret0 owner
+  debug ("   intent registered: " <> intentBinding V.secret0 owner)
+
+  debug ""
+  debug "4. Two assets are issued to the identity. Note what owns them: the"
+  debug "   name NS-DEMO-001, not a party. That is the reference that has to"
+  debug "   survive."
+  asset1Cid <- submit operator do
+    createCmd Asset with
+      operator
+      assetId = "ASSET-0001"
+      ownerIdentityId = V.identityId
+      description = "taken during the exposure window"
+      watchers
+  asset2Cid <- submit operator do
+    createCmd Asset with
+      operator
+      assetId = "ASSET-0002"
+      ownerIdentityId = V.identityId
+      description = "survives to answer to the successor"
+      watchers
+  debug ("   ASSET-0001 and ASSET-0002 owned by " <> V.identityId)
+
+  debug ""
+  debug "5. Normal operation. The owner re-points the controller to its"
+  debug "   standby party, authorised by a signature from its classical key."
+  actedCid <- submit owner do
+    exerciseCmd identityCid Identity_ClassicalAction with
+      actor = owner
+      newControllerLabel = V.labelOwnerStandby
+      signature = V.ownerActSig
+      statusCid
+      directoryCid
+  debug "   accepted. controller is now owner-standby, nonce 1."
+
+  debug ""
+  debug "6. The classical key is broken. An attacker recovers the private key"
+  debug "   from the public one and re-points the controller to itself."
+  debug "   The ledger accepts it. It cannot do otherwise: the signature is"
+  debug "   valid, because it is the same key. THIS IS THE EXPOSURE."
+  seizedCid <- submit attacker do
+    exerciseCmd actedCid Identity_ClassicalAction with
+      actor = attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSigN1
+      statusCid
+      directoryCid
+  debug "   accepted. the attacker now controls NS-DEMO-001."
+  debug "   And so it takes an asset. This is a real loss, not a near miss:"
+  stolenCid <- submit operator do
+    createCmd Identity with
+      operator
+      identityId = V.identityIdB
+      scheme = V.schemeClassical
+      classicalPubKey = Some V.classicalPubKeyB
+      successorCommitment = V.commitB
+      epoch = 0
+      actionNonce = 0
+      controller_ = attacker
+      intents = []
+      qsFingerprint = None
+      watchers
+  goneCid <- submit attacker do
+    exerciseCmd asset1Cid Asset_Transfer with
+      actor = attacker
+      identityCid = seizedCid
+      newOwnerIdentityCid = stolenCid
+  Some gone <- queryContractId operator goneCid
+  debug ("   ASSET-0001 is now owned by " <> gone.ownerIdentityId
+          <> ", the attacker's own identity. It is not coming back.")
+
+  debug ""
+  debug "   What the stolen key could NOT do, and this is the load-bearing"
+  debug "   part: it cannot touch the succession. The commitment is unchanged"
+  debug "   and the owner's intent is still on the record."
+  Some seized <- queryContractId operator seizedCid
+  debug ("   commitment: " <> seized.successorCommitment <> "  <- unchanged")
+  debug ("   intents   : " <> show (length seized.intents) <> " registered, still the owner's")
+
+  debug ""
+  debug "7. The break is declared. Who may declare it is the open question"
+  debug "   this demo does not answer; here the operator does, by fiat."
+  brokenStatusCid <- submit operator do
+    exerciseCmd statusCid SchemeStatus_DeclareBroken
+  debug "   secp256k1: BROKEN."
+  debug "   The attacker signs again, with the same key and a valid signature:"
+  submitMustFail attacker do
+    exerciseCmd seizedCid Identity_ClassicalAction with
+      actor = attacker
+      newControllerLabel = V.labelAttacker
+      signature = V.attackerActSigN1
+      statusCid = brokenStatusCid
+      directoryCid
+  debug "   REFUSED. Nothing changed about the key; the ledger stopped"
+  debug "   accepting it. The owner's own signature is refused too: from here"
+  debug "   the classical key authorises nothing at all."
+  debug "   Nor can the attacker present a status of its own making that says"
+  debug "   secp256k1 is sound. Every supporting contract is checked against"
+  debug "   this registry's operator and this identity's own scheme."
+
+  debug ""
+  debug "8. The attacker now sees the secret coming and registers an intent of"
+  debug "   its own, binding that secret to itself."
+  bothIntentsCid <- submit attacker do
+    exerciseCmd seizedCid Identity_RegisterIntent with
+      claimant = attacker
+      binding = intentBinding V.secret0 attacker
+  debug "   registered, and useless. The earliest intent this secret opens"
+  debug "   names the owner, and only that party may claim:"
+  submitMustFail attacker do
+    exerciseCmd bothIntentsCid Identity_Succeed with
+      newController = attacker
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+  debug "   REFUSED. Registering later buys nothing. This is why step 3"
+  debug "   happens at commitment time."
+
+  debug ""
+  debug "9. The owner claims the identity by revealing the secret committed at"
+  debug "   step 2. It takes no classical key with it: the scheme it moves to"
+  debug "   is one the ledger cannot verify, so from here it acts through its"
+  debug "   controller party alone."
+  succeededCid <- submit owner do
+    exerciseCmd bothIntentsCid Identity_Succeed with
+      newController = owner
+      secret = V.secret0
+      newScheme = V.schemeSuccessor
+      newClassicalPubKey = None
+      nextCommitment = V.commit1
+      newQsFingerprint = None
+  Some identity <- queryContractId operator succeededCid
+  debug "   ACCEPTED."
+  debug ("   identity  : " <> identity.identityId <> "   <- unchanged")
+  debug ("   epoch     : " <> show identity.epoch <> "              <- was 0")
+  debug ("   scheme    : " <> identity.scheme)
+  debug  "   classical key: none"
+  debug ("   intents   : " <> show (length identity.intents) <> ", cleared by the succession")
+  debug "   The revealed secret is public now, and it does not open the new"
+  debug "   commitment, so replaying it is refused."
+
+  debug ""
+  debug "10. The asset the attacker did not reach. Never touched by any of"
+  debug "    this: the same contract, still naming the identity it was issued"
+  debug "    to. What changed is who can move it."
+  Some asset2 <- queryContractId operator asset2Cid
+  debug ("    ASSET-0002 owned by " <> asset2.ownerIdentityId)
+  debug "    The attacker, which controlled this identity minutes ago, cannot:"
+  submitMustFail attacker do
+    exerciseCmd asset2Cid Asset_Transfer with
+      actor = attacker
+      identityCid = succeededCid
+      newOwnerIdentityCid = stolenCid
+  debug "    REFUSED."
+  debug "    The owner can, holding no classical key at all:"
+  recipientIdentityCid <- submit operator do
+    createCmd Identity with
+      operator
+      identityId = "NS-DEMO-003"
+      scheme = V.schemeClassical
+      classicalPubKey = None
+      successorCommitment = V.commitB
+      epoch = 0
+      actionNonce = 0
+      controller_ = recipient
+      intents = []
+      qsFingerprint = None
+      watchers
+  movedCid <- submit owner do
+    exerciseCmd asset2Cid Asset_Transfer with
+      actor = owner
+      identityCid = succeededCid
+      newOwnerIdentityCid = recipientIdentityCid
+  Some moved <- queryContractId operator movedCid
+  debug ("    ACCEPTED. ASSET-0002 now owned by " <> moved.ownerIdentityId)
+
+  debug ""
+  debug "===================================================================="
+  debug " The identity NS-DEMO-001 began under a classical key, survived that"
+  debug " key being broken, and is still controlled by its owner, which now"
+  debug " holds no classical key at all. The name never changed."
+  debug ""
+  debug " What it cost: one asset, taken in the window between the key being"
+  debug " broken and the break being declared. That window is the subject of"
+  debug " the CIP. Nothing here closes it; the mechanism only guarantees that"
+  debug " the identity itself, and the succession path, come out the far side."
+  debug ""
+  debug " What this is not: Canton's own namespaces live in the topology"
+  debug " layer, whose root keys are permanent and which only the protocol can"
+  debug " change. This is an application-level registry. It is evidence that"
+  debug " the mechanism holds, and a record of what it costs."
+  debug "===================================================================="
+  pure ()

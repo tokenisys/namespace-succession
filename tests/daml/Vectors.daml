@@ -1,0 +1,171 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Vectors.daml : GENERATED. Do not edit by hand.
+--
+-- Written by tools/gen_vectors.py, which self-verifies every signature with
+-- coincurve (libsecp256k1) before emitting. Regenerate with:
+--
+--   .venv/bin/python tools/gen_vectors.py
+--
+-- These are the only digests, commitments and signatures the package uses.
+-- TestEncodingGate asserts that DAML reproduces each of them; if it does not,
+-- DAML and Python disagree about the encoding, and work stops there. Read the
+-- mismatch. Never adjust a value here to reach green.
+
+module Vectors where
+
+-- ── identities, schemes and the pinned hex encodings ────────────────────────
+-- Each *Hex value is what DAML's toHex must produce for the value beside it,
+-- so the encoding itself is under test and not only the hashing.
+identityId : Text
+identityId = "NS-DEMO-001"
+identityIdB : Text
+identityIdB = "NS-DEMO-002"   -- the transfer target
+identityIdHex : Text
+identityIdHex = "4e532d44454d4f2d303031"   -- toHex identityId
+actTagHexExpected : Text
+actTagHexExpected = "73756363657373696f6e2d616374"   -- toHex "succession-act"; Encoding.actTagHex must equal this
+epoch0Hex : Text
+epoch0Hex = "0000000000000000"   -- toHex (0 : Int), 8-byte BE
+epoch1Hex : Text
+epoch1Hex = "0000000000000001"   -- toHex (1 : Int), 8-byte BE
+nonce0Hex : Text
+nonce0Hex = "0000000000000000"
+nonce1Hex : Text
+nonce1Hex = "0000000000000001"
+schemeClassical : Text
+schemeClassical = "secp256k1"
+schemeSuccessor : Text
+schemeSuccessor = "ml-dsa-65"   -- the ledger cannot verify this one; that is the point
+
+-- ── Directory labels ────────────────────────────────────────────────────────
+-- A classical action signs a LABEL, not a party: a Canton party identifier is
+-- allocated at run time and cannot be signed off ledger. The registry's
+-- Directory resolves the label on ledger.
+labelOwner : Text
+labelOwner = "owner"
+labelOwnerStandby : Text
+labelOwnerStandby = "owner-standby"
+labelAttacker : Text
+labelAttacker = "attacker"
+labelSuccessor : Text
+labelSuccessor = "successor"
+labelRecipient : Text
+labelRecipient = "recipient"
+labelGhost : Text
+labelGhost = "ghost"   -- deliberately not in the Directory
+
+-- ── keys ────────────────────────────────────────────────────────────────────
+-- 176-hex secp256k1 SubjectPublicKeyInfo DER. classicalPubKey is the key the
+-- identity is created with and the key the attacker is assumed to have
+-- recovered: there is one private key behind it, which is why no signature
+-- check can separate the owner from the attacker.
+classicalPubKey : Text
+classicalPubKey = "3056301006072a8648ce3d020106052b8104000a034200048b0f8add669df51b4b40c4d99d3afd756dc71bbe5c2e93ef3d76c51e166f508389a3b24f98e3d1ad1f4b71f26b1c7544e4e6f9c93b0e1e7b2c70c9cf9bfdc2b0"
+successorPubKey : Text
+successorPubKey = "3056301006072a8648ce3d020106052b8104000a03420004fcdc9cd66c665bf3e8b6e804a5d25751e3a8360e0a9588b8cd6ce12e3d8c87da9a588401d9a24e4da4a83adc8576c763f0d9410e40b72da84dfc603fbf4ef528"
+classicalPubKeyB : Text
+classicalPubKeyB = "3056301006072a8648ce3d020106052b8104000a03420004127ea74b1587725abc6c7439756b8f92d265d41f6d6c85ee292fc3d542f32b4fe7a9dfd7d690f7637ccfc8b44f66564648c478f94fbd58945715dd17a4709edc"
+
+-- ── successor secrets and commitments ───────────────────────────────────────
+-- commitN = sha256 secretN, over the decoded bytes of the 64-hex secret.
+secret0 : Text
+secret0 = "ebc7063155c01f336a6bd0525f142a6936c6758763f31a94bda337efbf37063b"
+commit0 : Text
+commit0 = "036f971aa7a2a0a1ce17669efff0100e77fee4ce1e9db2d6512643761565472e"   -- sha256 secret0
+secret1 : Text
+secret1 = "51b34f424a4972d12b06f249bfd2bb5156c8464c4e82d35dbbba564ad59545a2"
+commit1 : Text
+commit1 = "4477b9afb070cde5e02cb6d9d4d826d9b255268f6f03ee15ccc6a82deb585e9e"   -- sha256 secret1
+wrongSecret : Text
+wrongSecret = "9d3abd6acceb3b5283f1046256f46c3865beabce0bc31cbe624966ee7273a3ef"
+wrongSecretHash : Text
+wrongSecretHash = "4a5a8fecb45e57c2b48d09a074e652e23985d3d0fab56559bb0f205e603ed6f9"   -- not commit0
+commitB : Text
+commitB = "f8011bde64e2569a6805dfeac0b663ef198b867358531f63f0abaa79821c2bcb"
+
+-- ── action digests and signatures ───────────────────────────────────────────
+-- digest = sha256 (actTagHex <> toHex identityId <> toHex epoch
+--                            <> toHex actionNonce <> toHex newControllerLabel)
+ownerActDigest : Text
+ownerActDigest = "f2c7eb0f2f092ed147198a45d571d179c9ec4d42a3711408b41a244923fe38d3"   -- epoch 0, nonce 0, labelOwnerStandby
+ownerActSig : Text
+ownerActSig = "3045022100f16370ed1afbecec5303f47ce2800f0f5c4da6a1f404048a554f5d11f9fe3bd102205f167be87ff124e802484ba1d14997d91fcf74d19a6a615e13b9f9b3310a078d"   -- by classicalPubKey
+ownerActDigestN1 : Text
+ownerActDigestN1 = "82b9c9fdc285472bd314305988faa16205bcc5dcc736f65b18d764f898863edb"   -- epoch 0, nonce 1, labelOwner
+ownerActSigN1 : Text
+ownerActSigN1 = "30440220013e4cab494d995e6505d1e99d29be9d96dc01f6974824f2d3febf111f52960f0220074eb82cb55f7770815ca094b0e7d39648bb7a3b81047e37ef7af57ac4446c3a"   -- by classicalPubKey
+attackerActDigest : Text
+attackerActDigest = "92c4c7fb76c3fa5491db2be767773931dca511704d4b1c8695b27dea2ce2c710"   -- epoch 0, nonce 0, labelAttacker
+attackerActSig : Text
+attackerActSig = "3045022100e1186973b83db4151c474f82c0062f20d929d38dec25c6ec6ad0c49c213cfd6702202ef3b5e95296af3caeab0f803ab724e38f1bb53a8775d4106a7d126109509010"   -- by the SAME classical key
+attackerActDigestN1 : Text
+attackerActDigestN1 = "1cc61b49554f553c2da4732f06c2094e857714b3e9fe4727a1d934ffedc664a9"   -- epoch 0, nonce 1, labelAttacker
+attackerActSigN1 : Text
+attackerActSigN1 = "30450221008845df38ed4653e27ea5088763b9962bcc403db7ab6fe694698d069d80829a0d0220430cd97c9c6ca420e96ba9c84c413ccae0a8b5a20b24828611ac3339eb1d8da6"   -- the same theft, one nonce later
+ghostActDigest : Text
+ghostActDigest = "5ad7627bcb6682b162b02faf4ee3c1b0c1e693fcc55ce293caac53bb471a7bce"   -- epoch 0, nonce 0, labelGhost
+ghostActSig : Text
+ghostActSig = "30440220170d1895c2999d73b71d8c53dc96f960567a02a013c747b4090760a6dca90e3602204a925c45808b2a909d4c9c9dfd1be732be15fdf9540e9da80caced0d1b1f7fbd"   -- valid signature over a label the Directory lacks
+tamperedActSig : Text
+tamperedActSig = "3045022100f16370ed1afbecec5303f47ce2800f0f5c4da6a1f404048a554f5d11f9fe3bd102205f167be87ff124e802484ba1d14997d91fcf74d19a6a615e13b9f9b3310a0700"   -- ownerActSig, last byte flipped
+successorActDigest : Text
+successorActDigest = "d7d4b4da195cdf149a2e5e76bcbf8dec772672530f759cacc7e8b92ed31edacb"   -- epoch 1, nonce 0, labelRecipient
+successorActSig : Text
+successorActSig = "3045022100efb7e2a7ba1743983dfc9394361a51e191950700c82cedf15d0311eebf4ab96c022042e4117dea8dff8a69138e69c5f9cfa184a5357d61afd6ca147359277373251e"   -- by successorPubKey
+ownerActDigestAtNonce1 : Text
+ownerActDigestAtNonce1 = "1d5a8707bf90e0f85e89b6b461de0bdb934cb5a407e775fd59cf3f6863a436ac"   -- same action, nonce 1: ownerActSig is dead here
+ownerActDigestAtEpoch1 : Text
+ownerActDigestAtEpoch1 = "a5baa0d01e17f1bd06b1e6b082a3a59e3ca038a358ff446472bbddc3676cb206"   -- same action, epoch 1: ownerActSig is dead here
+
+-- ── claim intent bindings ───────────────────────────────────────────────────
+-- binding = sha256 (secret <> toHex claimant). A real claimant is a Party,
+-- whose identifier is allocated at run time, so these vectors use a fixed TEXT
+-- stand-in; the gate asserts that DAML's toHex on a Party equals toHex of that
+-- party's text, which is what makes the two equivalent.
+
+-- ── the quantum-safe key (Lamport over SHA-256) ─────────────────────────────
+-- The seeds, not the signatures: a signature is 512 values of 64 hex, and the
+-- test derives the same key from the same seed on both sides. The service
+-- draws real keys from the OS entropy pool; only these test keys are derived.
+qsSeedA : Text
+qsSeedA = "4a6dc55d370941724665eaefa7731e61454a067d46a8de9b992f044816db0e35"
+qsSeedB : Text
+qsSeedB = "64443303f2469b7417f74f0be4a0e53aefc08f5731b158df86e780dbbda32629"   -- the key the first signature names as next
+qsFingerprintA : Text
+qsFingerprintA = "6e846ad8a181e968f97c8af0441b0604402d62f00d66219e51fc0192ecf11c47"
+qsFingerprintB : Text
+qsFingerprintB = "4b11fa059dfa2af640f4d5555a64cab051893243bdf54fd80d69e2f060dc59e7"
+qsAction : Text
+qsAction = "recipient"
+qsEpochHex : Text
+qsEpochHex = "0000000000000001"   -- toHex (1 : Int)
+qsDigestA : Text
+qsDigestA = "c77137cc6e85083f738cb78ba481c84194053441cb05cc88f7eccad928df8c08"   -- identity, epoch 1, qsAction, next = B
+qsDigestTampered : Text
+qsDigestTampered = "f418f87cf8e017c8bef4c8aa1b9818ce93a8803230492c3817c41f69ffd071ad"   -- the same key, another action
+qsDigestSameAsTransfer : Text
+qsDigestSameAsTransfer = "1a8d506d9e992a64609a4d09753eab65eeee066f24a9ca1015688175904355b4"   -- everything the same but the tag: must not verify
+qsTransferActionExpected : Text
+qsTransferActionExpected = "transfer ASSET-0002 to NS-DEMO-002"   -- Encoding.qsTransferAction must build this
+qsTransferDigestA : Text
+qsTransferDigestA = "1f353d0c857976c6f0ff8a1adbd22b1e9024a900de80808bd6259bc1c784a6d0"
+qsRevealed0 : Text
+qsRevealed0 = "eb9d0654a1fe2fb43ad6337c9270b4b456112a93270cb5a8c21794a93cbf9689"   -- the secret revealed for bit 0
+qsOther0 : Text
+qsOther0 = "b64112980086933f88e65be0f91170b122e2f46a3e9f17ac571611583a140b25"   -- the hash of bit 0's unrevealed side
+qsBit0 : Text
+qsBit0 = "1"
+qsSigBytes : Text
+qsSigBytes = "16384"   -- bytes on the wire per signature
+
+-- ── claim intent bindings ───────────────────────────────────────────────────
+intentClaimantText : Text
+intentClaimantText = "claimant-party-stand-in"
+intentOtherText : Text
+intentOtherText = "another-party-stand-in"
+intentBinding0 : Text
+intentBinding0 = "6370c0a39f02fab74bfdde6a4a551aba5769eb870abc4f7b4e997db5e92a0747"   -- secret0 bound to intentClaimantText
+intentBindingOther : Text
+intentBindingOther = "ad517422e6ab08aba5354720584063c53f7ec9a4d1c2885defd511f276d3905f"   -- secret0 bound to a different claimant
+intentBindingWrongSecret : Text
+intentBindingWrongSecret = "7f626ae3d395dc530520043c5a7ccb6007b7b86624ae02df26f572f623dbb640"   -- a different secret, same claimant

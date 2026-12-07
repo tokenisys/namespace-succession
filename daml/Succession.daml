@@ -1,0 +1,476 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- ══════════════════════════════════════════════════════════════════════════════
+-- Succession.daml : the registry.
+--
+-- An application-level demonstration of committed key succession: an identity
+-- commits now to the hash of a successor secret, and after its classical key is
+-- broken the successor claims it by revealing the preimage, name and all.
+--
+-- This is a registry built on top of Canton, not a change to Canton. A real
+-- Canton namespace is the fingerprint of its root key and lives in the topology
+-- layer, which only the protocol can change; nothing here can rotate a root
+-- key. What this package can do is show that the mechanism holds, and what it
+-- costs, in a system that enforces its rules.
+--
+-- Every hashed or signed value comes from Encoding.daml, whose agreement with
+-- the off-ledger generator is proved by TestEncodingGate before any of this is
+-- trusted.
+--
+-- On signatories. The operator signs alone and `controller_` is an observer.
+-- This is deliberate: a stolen classical key must carry real authority,
+-- as a broken Canton root key does, and so must be able to re-point the
+-- controller on the strength of its signature. Were `controller_` a signatory,
+-- creating the successor contract would need the incoming controller's own
+-- authority, which a signature cannot supply. Who may act is therefore decided
+-- by the signature check and the party check below, not by DAML's signatory
+-- set. The cost is stated plainly rather than hidden: the operator can archive
+-- any identity unilaterally.
+--
+-- On `watchers`. Canton enforces visibility: a party that is not a stakeholder
+-- of a contract cannot exercise a choice on it, whatever the authorisation
+-- rules permit. `watchers` is the registry's publication list, modelling the
+-- fact that Canton topology state is public within a network. It also bounds
+-- the intent list, since one intent per claimant and a claimant must be a
+-- watcher.
+-- ══════════════════════════════════════════════════════════════════════════════
+
+module Succession where
+
+import DA.Crypto.Text (BytesHex, PublicKeyHex, SignatureHex)
+import qualified DA.List as L
+import DA.Optional (isNone)
+
+import Encoding
+
+-- | A registered claim intent: a party, and its binding to a secret it has not
+-- revealed. The binding is a hash, so it discloses nothing about the secret;
+-- what it does is fix, in advance and on the record, which party a given secret
+-- entitles to claim.
+data Intent = Intent
+  with
+    claimant : Party
+    binding : BytesHex
+  deriving (Eq, Show)
+
+-- | The earliest registered intent that this secret opens, if any.
+--
+-- `filter` preserves order and `intents` is only ever appended to, so the head
+-- of the matches is the earliest registration. That is the whole of the rule:
+-- whoever committed first to this secret is the only party that may use it, so
+-- a secret seen in flight cannot be turned into a claim by whoever saw it.
+winningClaimant : BytesHex -> [Intent] -> Optional Party
+winningClaimant secretHex intents =
+  case filter (\i -> i.binding == intentBinding secretHex i.claimant) intents of
+    [] -> None
+    (i :: _) -> Some i.claimant
+
+-- | Whether a signature scheme is still considered sound.
+--
+-- Who may declare a break is an open design question, and the most important
+-- one this demo does not answer. On a real network one party's word cannot be
+-- the trigger: a false declaration freezes every classical action, and a
+-- withheld one leaves every identity exposed for as long as it is withheld. It
+-- wants a governance process, or evidence a ledger can check. For this demo it
+-- is the operator, by fiat, and that is recorded here rather than hidden.
+template SchemeStatus
+  with
+    operator : Party
+    scheme : Text
+      -- ^ The scheme this status is about, e.g. "secp256k1". An identity
+      -- records its own scheme and will not accept a status for another one.
+    broken : Bool
+    watchers : [Party]
+  where
+    signatory operator
+    observer watchers
+
+    ensure scheme /= ""
+
+    choice SchemeStatus_DeclareBroken : ContractId SchemeStatus
+      controller operator
+      do
+        assertMsg "the scheme is already declared broken" (not broken)
+        create this with broken = True
+
+-- | The registry's map from controller labels to parties.
+--
+-- A classical action signs a label, never a party: a Canton party identifier is
+-- allocated at run time and so cannot be signed off ledger. This contract is
+-- what turns a signed label into a party, on ledger, at the moment the action
+-- is exercised.
+template Directory
+  with
+    operator : Party
+    entries : [(Text, Party)]
+    watchers : [Party]
+  where
+    signatory operator
+    observer watchers
+
+    -- A repeated label would make the mapping ambiguous, and so would make it
+    -- unclear what a signature over that label actually authorised.
+    ensure L.unique (map fst entries)
+
+-- | An identity whose name outlives its keys.
+--
+-- `identityId` is the stable name. It is never changed by any choice here, and
+-- that is the whole point: a succession replaces the key material and the
+-- controller while leaving the name, and so everything that references the
+-- name, exactly as it was.
+--
+-- THE INVARIANT. No path except `Identity_Succeed` changes
+-- `successorCommitment` or clears `intents`. `Identity_ClassicalAction` may
+-- change only `controller_` and `actionNonce`; `Identity_RegisterIntent` may
+-- only append to `intents`. So a stolen classical key, however much damage it
+-- does with the authority it carries, can neither retarget the succession nor
+-- discard the claims already registered against it. This is what keeps the
+-- succession path intact through the exposure window.
+template Identity
+  with
+    operator : Party
+      -- ^ The registry, and the sole signatory. See the note at the top.
+    identityId : Text
+      -- ^ Stable across every succession. Never rewritten.
+    scheme : Text
+      -- ^ The signature scheme `classicalPubKey` belongs to. A classical action
+      -- requires a SchemeStatus for this scheme, so declaring secp256k1 broken
+      -- does not disturb an identity that has already moved off it.
+    classicalPubKey : Optional PublicKeyHex
+      -- ^ 176-hex secp256k1 SubjectPublicKeyInfo DER, or None. The key whose
+      -- eventual recovery this whole mechanism assumes. None once the identity
+      -- has moved to a quantum-safe key.
+    successorCommitment : BytesHex
+      -- ^ sha256 of the successor secret. Breaking this needs a SHA-256
+      -- preimage, not a discrete logarithm, so recovering the private key
+      -- behind `classicalPubKey` does not touch it.
+    epoch : Int
+      -- ^ Incremented by a succession and by nothing else.
+    actionNonce : Int
+      -- ^ Incremented by every classical action and bound into every signed
+      -- digest, so no classical signature can ever be replayed. Reset to 0 by
+      -- a succession, which is safe because the epoch has changed.
+    controller_ : Party
+      -- ^ The party that currently acts for this identity on the ledger. An
+      -- observer, not a signatory: see the note at the top.
+    intents : [Intent]
+      -- ^ Registered claim intents, oldest first. One per claimant, and a
+      -- claimant must be a watcher, so the list is bounded by the watcher list
+      -- rather than by a cap: a cap would let any watcher fill the list with
+      -- junk and lock the owner out.
+    watchers : [Party]
+    qsFingerprint : Optional BytesHex
+      -- ^ The fingerprint of the current quantum-safe key: a Lamport
+      -- one-time key over SHA-256, which Canton verifies on ledger with nothing
+      -- but sha256. The ledger stores the fingerprint and never the key.
+      --
+      -- Each key signs once. Every quantum-safe choice below verifies against
+      -- this fingerprint and installs the next one in the same transaction, so
+      -- accepting a signature and retiring the key that made it are one act.
+      --
+      -- It sits LAST because Canton's upgrade check requires it: a new field
+      -- anywhere else answers NOT_VALID_UPGRADE_PACKAGE, "any new fields must
+      -- be added at the end of the record". Measured against 0.1.0 on
+      -- 2026-12-03.
+  where
+    signatory operator
+    observer controller_, watchers
+
+    ensure identityId /= "" && scheme /= "" && epoch >= 0 && actionNonce >= 0
+
+    -- | An action authorised by the classical key, not by a party.
+    --
+    -- This is where a stolen key does its damage. The signature is checked and
+    -- nothing else is: the ledger cannot tell the owner from a thief holding
+    -- the same key, so until a break is declared the thief can re-point the
+    -- controller and move everything the identity owns. That is the exposure
+    -- the CIP exists to address, and it is faithful to a broken Canton root
+    -- key, which can sign new delegations for its namespace.
+    --
+    -- What it cannot do is touch the succession: see THE INVARIANT above.
+    choice Identity_ClassicalAction : ContractId Identity
+      with
+        actor : Party
+          -- ^ Whoever submits. Authority comes from the signature, not from
+          -- who this is.
+        newControllerLabel : Text
+          -- ^ A Directory label, resolved below. This is what was signed.
+        signature : SignatureHex
+        statusCid : ContractId SchemeStatus
+        directoryCid : ContractId Directory
+      controller actor
+      do
+        -- Every fetched supporting contract is checked against this registry's
+        -- operator and this identity's own scheme. Without the
+        -- operator check, an attacker could present a SchemeStatus of its own
+        -- making that says the broken scheme is sound.
+        status <- fetch statusCid
+        assertMsg "the scheme status belongs to another operator"
+          (status.operator == operator)
+        assertMsg "the scheme status is for another scheme"
+          (status.scheme == scheme)
+        assertMsg "the classical scheme is declared broken; classical actions are refused"
+          (not status.broken)
+
+        directory <- fetch directoryCid
+        assertMsg "the directory belongs to another operator"
+          (directory.operator == operator)
+
+        key <- case classicalPubKey of
+          None -> abort "this identity holds no classical key, so no classical action is possible"
+          Some k -> pure k
+
+        let digest = actionDigest identityId epoch actionNonce newControllerLabel
+        assertMsg "the classical signature does not authorise this action"
+          (verifyClassical signature digest key)
+
+        newController <- case L.lookup newControllerLabel directory.entries of
+          None -> abort "the directory holds no party for that controller label"
+          Some p -> pure p
+
+        -- Only these two fields move. THE INVARIANT.
+        create this with
+          controller_ = newController
+          actionNonce = actionNonce + 1
+
+    -- | Register an intent to claim, before revealing anything.
+    --
+    -- The binding is sha256 (secret <> toHex claimant), so it proves nothing
+    -- and discloses nothing; it only fixes the order. A claimant that registers
+    -- before anyone else is the only party a given secret will ever let succeed,
+    -- which closes the leak of a secret from a claim rejected after its views
+    -- were distributed.
+    --
+    -- The recommended practice, which the demo follows, is to register at the
+    -- moment the commitment is made. An owner who waits is protected only
+    -- against claimants later than itself.
+    choice Identity_RegisterIntent : ContractId Identity
+      with
+        claimant : Party
+        binding : BytesHex
+      controller claimant
+      do
+        assertMsg "only a party the registry publishes to may register an intent"
+          (claimant `elem` watchers)
+        -- One intent per claimant. This, with the watcher check, is what bounds
+        -- the list: no party can enlarge it twice, so it can never grow past
+        -- the publication list and no claimant can crowd another out.
+        assertMsg "that claimant already has a registered intent"
+          (not (any (\i -> i.claimant == claimant) intents))
+
+        create this with intents = intents ++ [Intent with claimant, binding]
+
+    -- | Claim the identity by revealing the committed secret.
+    --
+    -- No signature is required and none could be: the claimant's authority is
+    -- the preimage, and DAML verifies no post-quantum signature on ledger
+    -- (DA.Crypto.Text offers sha256, keccak256 and secp256k1 verification
+    -- only). What stops the reveal being stolen in flight is the intent
+    -- registered beforehand, not a signature.
+    choice Identity_Succeed : ContractId Identity
+      with
+        newController : Party
+        secret : BytesHex
+          -- ^ The preimage of successorCommitment. Public from here on.
+        newScheme : Text
+        newClassicalPubKey : Optional PublicKeyHex
+          -- ^ None from here on: an identity that has recovered holds a
+          -- quantum-safe key instead, and the classical path is closed to it.
+        nextCommitment : BytesHex
+          -- ^ The commitment for the succession after this one.
+        newQsFingerprint : Optional BytesHex
+          -- ^ The first quantum-safe key's fingerprint. This is
+          -- where the identity stops depending on a scheme a quantum computer
+          -- can break: from here it signs with a key made only of hashes.
+      controller newController
+      do
+        assertMsg "the secret does not open the successor commitment"
+          (commitmentOf secret == successorCommitment)
+
+        -- The secret is public from here on, so it must not open what it
+        -- installs. Without this a claimant could commit to the commitment it
+        -- just satisfied and leave the identity claimable by anyone watching.
+        assertMsg "the next commitment is opened by the secret just revealed"
+          (commitmentOf secret /= nextCommitment)
+
+        -- The earliest registered intent this secret opens names the
+        -- only party that may succeed.
+        case winningClaimant secret intents of
+          None -> abort "no registered intent is opened by this secret"
+          Some winner -> assertMsg
+            "an earlier registered intent names another claimant"
+            (winner == newController)
+
+        create this with
+          controller_ = newController
+          scheme = newScheme
+          classicalPubKey = newClassicalPubKey
+          qsFingerprint = newQsFingerprint
+          successorCommitment = nextCommitment
+          epoch = epoch + 1
+          actionNonce = 0
+          intents = []
+          -- identityId and watchers are deliberately untouched.
+
+    -- | An action authorised by the quantum-safe key.
+    --
+    -- The signature is verified here, on ledger, by 257 sha256 calls and
+    -- nothing else: no curve, no pairing, no lattice. The key that made it is
+    -- retired in the same transaction, because `nextFingerprint` replaces the
+    -- one it was checked against.
+    --
+    -- It consults no SchemeStatus. There is no break to declare for a
+    -- hash-based key in this demo, and inventing a status row for one would
+    -- suggest the ledger might later refuse it, which is the opposite of the
+    -- point.
+    choice Identity_QuantumSafeAction : ContractId Identity
+      with
+        actor : Party
+        newControllerLabel : Text
+        revealed : [BytesHex]
+          -- ^ One secret per bit of the digest.
+        others : [BytesHex]
+          -- ^ The hash of each bit's unrevealed side, which the verifier
+          -- cannot compute and the signer must supply.
+        nextFingerprint : BytesHex
+        directoryCid : ContractId Directory
+      controller actor
+      do
+        fp <- case qsFingerprint of
+          None -> abort "this identity holds no quantum-safe key"
+          Some f -> pure f
+
+        directory <- fetch directoryCid
+        assertMsg "the directory belongs to another operator"
+          (directory.operator == operator)
+
+        let digest = qsActionDigest identityId epoch newControllerLabel nextFingerprint
+        assertMsg "the quantum-safe signature does not authorise this action"
+          (qsVerify digest revealed others fp)
+        -- A key that named itself as its own successor could sign twice, which
+        -- is the one thing a one-time scheme must not allow.
+        assertMsg "the next key must not be the key that just signed"
+          (nextFingerprint /= fp)
+
+        newController <- case L.lookup newControllerLabel directory.entries of
+          None -> abort "the directory holds no party for that controller label"
+          Some party -> pure party
+
+        create this with
+          controller_ = newController
+          qsFingerprint = Some nextFingerprint
+          actionNonce = actionNonce + 1
+
+    -- | Move an asset, authorised by the quantum-safe key.
+    --
+    -- The action text is built HERE from the fetched contracts, never taken
+    -- from the submission, so a signature cannot be moved to another asset or
+    -- another recipient. The transfer itself is done by the Asset's own
+    -- operator-controlled choice, so that the asset's rules stay in the asset.
+    choice Identity_QuantumSafeTransfer : ContractId Identity
+      with
+        actor : Party
+        assetCid : ContractId Asset
+        newOwnerIdentityCid : ContractId Identity
+        revealed : [BytesHex]
+        others : [BytesHex]
+        nextFingerprint : BytesHex
+      controller actor
+      do
+        fp <- case qsFingerprint of
+          None -> abort "this identity holds no quantum-safe key"
+          Some f -> pure f
+
+        asset <- fetch assetCid
+        assertMsg "that identity does not own this asset"
+          (asset.ownerIdentityId == identityId)
+        assertMsg "the asset is registered with another operator"
+          (asset.operator == operator)
+        recipient <- fetch newOwnerIdentityCid
+        assertMsg "the recipient identity is registered with another operator"
+          (recipient.operator == operator)
+
+        let action = qsTransferAction asset.assetId recipient.identityId
+            digest = qsTransferDigest identityId epoch action nextFingerprint
+        assertMsg "the quantum-safe signature does not authorise this transfer"
+          (qsVerify digest revealed others fp)
+        assertMsg "the next key must not be the key that just signed"
+          (nextFingerprint /= fp)
+
+        _ <- exercise assetCid Asset_TransferAuthorised with
+               newOwnerIdentityId = recipient.identityId
+
+        create this with
+          qsFingerprint = Some nextFingerprint
+          actionNonce = actionNonce + 1
+
+-- | A downstream contract owned by an identity rather than by a party.
+--
+-- It exists to show what succession is for. No choice on Identity touches this
+-- contract: after a succession its contract id is unchanged and it still names
+-- the same owner, while the party able to move it has changed. That is the
+-- property a Canton namespace needs and cannot have today, because a party ID
+-- contains the fingerprint of the root key it was issued under.
+template Asset
+  with
+    operator : Party
+    assetId : Text
+    ownerIdentityId : Text
+      -- ^ An identity, not a party. This is the reference that survives.
+    description : Text
+    watchers : [Party]
+  where
+    signatory operator
+    observer watchers
+
+    ensure assetId /= "" && ownerIdentityId /= ""
+
+    -- | Transfer, authorised by the owning identity's current controller.
+    --
+    -- Both identities are fetched rather than taken on trust from their ids, so
+    -- a transfer cannot name an identity that does not exist or one that
+    -- belongs to another registry. Note that this needs no classical key: a
+    -- successor holding none still moves what it owns.
+    choice Asset_Transfer : ContractId Asset
+      with
+        actor : Party
+        identityCid : ContractId Identity
+          -- ^ The owning identity, read to find who may act for it now.
+        newOwnerIdentityCid : ContractId Identity
+      controller actor
+      do
+        owner <- fetch identityCid
+        assertMsg "that identity does not own this asset"
+          (owner.identityId == ownerIdentityId)
+        assertMsg "the owning identity is registered with another operator"
+          (owner.operator == operator)
+        assertMsg "only the identity's current controller may transfer this asset"
+          (owner.controller_ == actor)
+        -- Once an identity is governed by a quantum-safe key, the controller
+        -- party alone is not enough: a transfer must carry a signature that
+        -- key made, through Identity_QuantumSafeTransfer. Without this, the
+        -- party could move the asset unsigned and the demo's claim that the
+        -- asset answers to a quantum-safe key would be false.
+        assertMsg "this identity is governed by a quantum-safe key; a transfer must carry its signature"
+          (isNone owner.qsFingerprint)
+
+        recipient <- fetch newOwnerIdentityCid
+        assertMsg "the recipient identity is registered with another operator"
+          (recipient.operator == operator)
+
+        create this with ownerIdentityId = recipient.identityId
+
+    -- | The transfer itself, with no authority check of its own.
+    --
+    -- It exists so that Identity_QuantumSafeTransfer can move an asset once it
+    -- has verified a one-time signature, without the asset's rules moving into
+    -- the identity template. The operator controls it, and could therefore
+    -- call it directly and move any asset: that is the same power noted at the
+    -- top of this module, which already lets the operator archive anything on
+    -- this registry, and it is not widened here.
+    choice Asset_TransferAuthorised : ContractId Asset
+      with
+        newOwnerIdentityId : Text
+      controller operator
+      do
+        assertMsg "a transfer needs a recipient identity" (newOwnerIdentityId /= "")
+        create this with ownerIdentityId = newOwnerIdentityId

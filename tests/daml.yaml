@@ -1,0 +1,19 @@
+# The evidence package: the encoding gate, the scenario scripts and the demo.
+# Never uploaded. It takes the product package as a data-dependency, so the
+# scripts exercise exactly the templates that would be deployed, through the
+# same package boundary a client sees.
+#
+# Build the product package first; ./gate.sh does both in order.
+sdk-version: 3.4.11
+name: succession-demo-tests
+version: 0.2.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
+data-dependencies:
+  - ../.daml/dist/succession-demo-0.2.0.dar
+build-options:
+  - --target=2.1
+  - -Wno-crypto-text-is-alpha

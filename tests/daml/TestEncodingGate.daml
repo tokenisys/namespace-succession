@@ -1,0 +1,217 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- ══════════════════════════════════════════════════════════════════════════════
+-- TestEncodingGate.daml : the encoding gate.
+--
+-- This runs before anything else in the package matters. It proves, in DAML,
+-- that Encoding.daml reproduces every value tools/gen_vectors.py produced, and
+-- that DA.Crypto.Text's secp256k1WithEcdsaOnly accepts exactly the signatures
+-- coincurve's libsecp256k1 accepts and refuses the ones it refuses.
+--
+-- PASS means Python and DAML agree on the encoding, and the templates may be
+-- trusted to be checking what they say they check.
+-- FAIL means they disagree. That is a defect and work stops there: read the
+-- mismatch, report it, and do not touch a vector to make it go away.
+--
+-- Run: daml test
+-- ══════════════════════════════════════════════════════════════════════════════
+
+module TestEncodingGate where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.Crypto.Text (byteCount, sha256, toHex)
+import DA.List ((!!))
+import qualified DA.Text as T
+
+import Encoding
+import QsTestKey
+import Vectors
+
+-- | 1. The hex encodings themselves. toHex is what every digest is built from,
+-- so if DAML's UTF-8 or big-endian encoding differed from Python's, every
+-- digest below would be wrong for a reason no hash comparison would explain.
+test_hex_encoding_parity : Script ()
+test_hex_encoding_parity = script do
+  toHex identityId === identityIdHex
+  toHex "succession-act" === actTagHexExpected
+  actTagHex === actTagHexExpected          -- the pinned literal is the right one
+  toHex (0 : Int) === epoch0Hex
+  toHex (1 : Int) === epoch1Hex
+  toHex (0 : Int) === nonce0Hex
+  toHex (1 : Int) === nonce1Hex
+  -- toHex on Int is a fixed 8-byte big-endian field, not a minimal encoding.
+  T.length epoch0Hex === 16
+  T.length nonce1Hex === 16
+  pure ()
+
+-- | 2. toHex on a Party is toHex of that party's text. The intent vectors use a
+-- text stand-in because a party identifier is allocated at run time; this is
+-- the assertion that makes the stand-in equivalent to the real thing.
+test_party_hex_parity : Script ()
+test_party_hex_parity = script do
+  p <- allocateParty "claimant"
+  toHex p === toHex (partyToText p)
+  intentBinding secret0 p === intentBindingOf secret0 (partyToText p)
+  pure ()
+
+-- | 3. sha256 over decoded bytes, against Python's hashlib. These are the
+-- commitments the succession turns on.
+test_commitment_parity : Script ()
+test_commitment_parity = script do
+  commitmentOf secret0 === commit0
+  commitmentOf secret1 === commit1
+  commitmentOf wrongSecret === wrongSecretHash
+
+  -- The commitments are distinct, and the secret that opens one does not open
+  -- the other. This is the property the whole demo rests on.
+  assertMsg "commit0 and commit1 collide" (commit0 /= commit1)
+  assertMsg "the wrong secret opens commit0" (wrongSecretHash /= commit0)
+  assertMsg "the revealed secret opens the next commitment"
+    (commitmentOf secret0 /= commit1)
+
+  byteCount commit0 === 32
+  byteCount secret0 === 32
+  pure ()
+
+-- | 3b. The quantum-safe key. DAML derives the same key from the
+-- same seed, reaches the same fingerprint and the same digest, accepts the
+-- signature it makes, and refuses the three ways one can be wrong.
+--
+-- This is the gate for the scheme Canton verifies on ledger, so the negative
+-- cases matter as much as the positive one: a verifier that accepts everything
+-- would pass the first assertion alone.
+test_quantum_safe_parity : Script ()
+test_quantum_safe_parity = script do
+  -- The fingerprint, against Python's.
+  qsFingerprintOf qsSeedA === qsFingerprintA
+  qsFingerprintOf qsSeedB === qsFingerprintB
+  assertMsg "two different seeds gave one fingerprint"
+    (qsFingerprintA /= qsFingerprintB)
+
+  -- The digest, against Python's, and spelled out once besides.
+  qsActionDigest identityId 1 qsAction qsFingerprintB === qsDigestA
+  sha256 (qsActTagHex <> toHex identityId <> qsEpochHex <> toHex qsAction
+                      <> qsFingerprintB) === qsDigestA
+  qsActionDigest identityId 1 labelAttacker qsFingerprintB === qsDigestTampered
+
+  -- The two tags separate an action from a transfer. Everything else about
+  -- these two digests is identical, so if the tags were one value they would
+  -- be one digest and a signature for either would serve for both.
+  qsTransferDigest identityId 1 qsAction qsFingerprintB === qsDigestSameAsTransfer
+  assertMsg "the action and transfer tags produce one digest"
+    (qsDigestA /= qsDigestSameAsTransfer)
+  qsTransferAction "ASSET-0002" identityIdB === qsTransferActionExpected
+  qsTransferDigest identityId 1 qsTransferActionExpected qsFingerprintB
+    === qsTransferDigestA
+
+  -- The bits, and the one concrete pair of values Python emitted.
+  length (qsBits qsDigestA) === qsPairs
+  (qsBits qsDigestA !! 0) === (if qsBit0 == "0" then 0 else 1)
+  let (revealed, others) = qsSignOf qsSeedA qsDigestA
+  (revealed !! 0) === qsRevealed0
+  (others !! 0) === qsOther0
+  length revealed === qsPairs
+  length others === qsPairs
+
+  -- The signature verifies.
+  qsVerify qsDigestA revealed others qsFingerprintA === True
+
+  -- And the ways it can be wrong, each refused.
+  qsVerify qsDigestTampered revealed others qsFingerprintA === False
+  -- An action signature presented as a transfer signature, and the reverse.
+  qsVerify qsDigestSameAsTransfer revealed others qsFingerprintA === False
+  let (tRevealed, tOthers) = qsSignOf qsSeedA qsDigestSameAsTransfer
+  qsVerify qsDigestSameAsTransfer tRevealed tOthers qsFingerprintA === True
+  qsVerify qsDigestA tRevealed tOthers qsFingerprintA === False
+  qsVerify qsDigestA revealed others qsFingerprintB === False
+  let flipped = (qsSecretOf qsSeedA 7 (1 - (qsBits qsDigestA !! 7)))
+      wrongBit = take 7 revealed <> [flipped] <> drop 8 revealed
+  qsVerify qsDigestA wrongBit others qsFingerprintA === False
+
+  -- A signature of the wrong length is refused rather than read short.
+  qsVerify qsDigestA (take 255 revealed) others qsFingerprintA === False
+  pure ()
+
+-- | 4. The claim intent binding, and that it separates claimants and secrets.
+test_intent_binding_parity : Script ()
+test_intent_binding_parity = script do
+  intentBindingOf secret0 intentClaimantText === intentBinding0
+  intentBindingOf secret0 intentOtherText === intentBindingOther
+  intentBindingOf wrongSecret intentClaimantText === intentBindingWrongSecret
+
+  -- A binding is useless to anyone but the party it names: the same secret
+  -- under another claimant is a different binding, which is what stops a
+  -- watcher turning a secret it saw into a claim of its own.
+  assertMsg "the claimant is not bound" (intentBinding0 /= intentBindingOther)
+  assertMsg "the secret is not bound" (intentBinding0 /= intentBindingWrongSecret)
+
+  -- And it reveals nothing: it is a hash, the same size as any other.
+  byteCount intentBinding0 === 32
+  pure ()
+
+-- | 5. The action digest, which binds identity, epoch, nonce and action.
+test_action_digest_parity : Script ()
+test_action_digest_parity = script do
+  actionDigest identityId 0 0 labelOwnerStandby === ownerActDigest
+  actionDigest identityId 0 1 labelOwner === ownerActDigestN1
+  actionDigest identityId 0 0 labelAttacker === attackerActDigest
+  actionDigest identityId 0 1 labelAttacker === attackerActDigestN1
+  actionDigest identityId 0 0 labelGhost === ghostActDigest
+  actionDigest identityId 1 0 labelRecipient === successorActDigest
+  actionDigest identityId 0 1 labelOwnerStandby === ownerActDigestAtNonce1
+  actionDigest identityId 1 0 labelOwnerStandby === ownerActDigestAtEpoch1
+
+  -- The digest is sensitive to each of the four bindings.
+  assertMsg "the action is not bound" (ownerActDigest /= attackerActDigest)
+  assertMsg "the nonce is not bound" (ownerActDigest /= ownerActDigestAtNonce1)
+  assertMsg "the epoch is not bound" (ownerActDigest /= ownerActDigestAtEpoch1)
+  assertMsg "the identity is not bound"
+    (actionDigest identityIdB 0 0 labelOwnerStandby /= ownerActDigest)
+
+  -- Spelled out once, so the hex concatenation is visible and not only hidden
+  -- behind the helper.
+  let spelled = sha256 (actTagHex <> identityIdHex <> epoch0Hex <> nonce0Hex
+                                  <> toHex labelOwnerStandby)
+  spelled === ownerActDigest
+  pure ()
+
+-- | 6. The gate proper: DAML's verifier against coincurve's. Every signature in
+-- Vectors.daml was self-verified by the generator before it was written.
+test_signature_parity : Script ()
+test_signature_parity = script do
+  byteCount classicalPubKey === 88        -- 176 hex
+  byteCount successorPubKey === 88
+  byteCount classicalPubKeyB === 88
+
+  -- The owner's lawful actions verify under the classical key.
+  verifyClassical ownerActSig ownerActDigest classicalPubKey === True
+  verifyClassical ownerActSigN1 ownerActDigestN1 classicalPubKey === True
+
+  -- The attacker's action verifies too, under the SAME key. This is not a
+  -- defect in the check; it is the exposure the CIP exists to address.
+  verifyClassical attackerActSig attackerActDigest classicalPubKey === True
+  verifyClassical attackerActSigN1 attackerActDigestN1 classicalPubKey === True
+  -- and the theft's own signature is spent once the nonce moves
+  verifyClassical attackerActSig attackerActDigestN1 classicalPubKey === False
+
+  -- A valid signature over a label the Directory does not carry. The signature
+  -- is sound; the action still has nowhere to go.
+  verifyClassical ghostActSig ghostActDigest classicalPubKey === True
+
+  -- A tampered signature is refused.
+  verifyClassical tamperedActSig ownerActDigest classicalPubKey === False
+
+  -- A signature is bound to its digest. The owner's nonce-0 signature is dead
+  -- at nonce 1, and dead at epoch 1.
+  verifyClassical ownerActSig ownerActDigestAtNonce1 classicalPubKey === False
+  verifyClassical ownerActSig ownerActDigestAtEpoch1 classicalPubKey === False
+
+  -- And bound to its key.
+  verifyClassical ownerActSig ownerActDigest successorPubKey === False
+  verifyClassical ownerActSig ownerActDigest classicalPubKeyB === False
+
+  -- The successor's key signs at its own epoch and nowhere else.
+  verifyClassical successorActSig successorActDigest successorPubKey === True
+  verifyClassical successorActSig successorActDigest classicalPubKey === False
+  verifyClassical successorActSig ownerActDigest successorPubKey === False
+  pure ()
